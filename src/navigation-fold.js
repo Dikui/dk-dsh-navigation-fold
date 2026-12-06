@@ -4,13 +4,13 @@
  * no longer push the other group's heading around. This is a structural adapter
  * for the shipped sidebar DOM, not an official sidebar extension contract.
  * @param {Document} document
- * @param {{ sessions?: { list?: { getSnapshot?: () => any, subscribe?: (fn: () => void) => (() => void) | void } } }} [options]
+ * @param {{sessions?: object, onBindSessions?: (bind: (service: object) => () => void) => void}} [options] - Supply the session service directly, or bind it for the lifetime of its Cordis scope.
  * @returns {() => void} Restore the original sidebar and remove the enhancement.
  */
 export function installNavigationFold(document, options = {}) {
   const window = document.defaultView;
   if (!window || !document.body) return () => {};
-  const sessions = options.sessions;
+  let sessions;
   // The host may re-apply a client plugin without disposing the previous run
   // (reload, re-enable, hot update), and every run would stack its own switch
   // above the same sidebar. Take over from that run instead of doubling up.
@@ -57,7 +57,7 @@ export function installNavigationFold(document, options = {}) {
    in a Fork section, so a level's title still starts farther right than its
    parent's; a list with no Fork links never gets this attribute and keeps the
    native padding exactly. */
-[data-dk-branch-tree]>[data-row-key^="session:"]{position:relative;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + 14px + (var(--dk-branch-depth,0) * 12px))!important}
+[data-dk-branch-row]{position:relative;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + 14px + (var(--dk-branch-depth,0) * 12px))!important}
 [data-dk-branch-toggle]{position:absolute;inset-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + (var(--dk-branch-depth,0) * 12px));top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:14px;height:16px;margin:0;padding:0;border:0;border-radius:3px;background:transparent;color:var(--dsw-alias-state-business-primary,#4d6bfe);cursor:pointer}
 [data-dk-branch-toggle] svg{display:block;width:14px;height:14px;pointer-events:none}
 [data-dk-branch-toggle]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:1px}
@@ -123,23 +123,98 @@ export function installNavigationFold(document, options = {}) {
     tabs.set(panel, tab);
     switcher.append(tab);
   }
-  function sessionIdOf(element) {
-    const key = element.getAttribute('data-row-key');
-    return key && key.startsWith('session:') ? key.slice('session:'.length) : null;
+  // rc.5 HoverCard: span > anchor + optional copy-status span. Move that
+  // whole unit, but style and annotate only the native anchor inside it.
+  function nativeRow(unit) {
+    let row = unit;
+    if (unit?.matches('span:not([role]):not([data-row-key])')) {
+      const [first, status] = unit.children;
+      if (unit.children.length > 2 || (status && !status.matches('span[role=status]:not([data-row-key])')) ||
+        status?.childElementCount || [...unit.childNodes].some(node => node.nodeType === 3 && node.textContent.trim())) return null;
+      row = first;
+    }
+    return row?.matches('div[role=treeitem][data-row-key]') ? row : null;
   }
-  function directChild(section, prefix) {
-    return [...section.children].find(child => child.getAttribute('data-row-key')?.startsWith(prefix)) ?? null;
+  function readSection(section) {
+    if (!section.matches('div:not([role]):not([data-row-key])')) return null;
+    const units = [...section.children];
+    const key = nativeRow(units.shift())?.getAttribute('data-row-key');
+    if (!key?.startsWith('workspace:') || key === 'workspace:') return null;
+    const nested = units[0]?.matches('div[role=group]') ? units.shift() : null;
+    const last = units.at(-1);
+    const anchor = last?.tagName === 'BUTTON' && last.getAttribute('data-row-key') === `overflow:${key.slice('workspace:'.length)}` ? units.pop() : null;
+    const entries = new Map();
+    for (const unit of units) {
+      const row = nativeRow(unit);
+      const key = row?.getAttribute('data-row-key');
+      if (!key?.startsWith('session:')) return null;
+      const id = key.slice('session:'.length);
+      if (!id || entries.has(id)) return null;
+      entries.set(id, { unit, row });
+    }
+    return { entries, anchor, nested };
   }
-  function sectionAnchor(section, header) {
-    let anchor = header?.nextElementSibling ?? null;
-    while (anchor && sessionIdOf(anchor)) anchor = anchor.nextElementSibling;
-    return anchor;
+  // Normal rc.5 Forks are independent sessions: the source id and child id
+  // coexist at creation, not in the subsequent list snapshot. A key per child
+  // keeps writes from different tabs independent. Never read chat or titles.
+  const forkKey = 'dk-dsh-navigation-fold:fork-parent:v1:';
+  const forkParents = new Map();
+  function recordedParent(child) {
+    if (!forkParents.has(child)) {
+      let parent = null;
+      try { parent = window.localStorage.getItem(forkKey + child); } catch { /* memory only */ }
+      forkParents.set(child, parent);
+    }
+    return forkParents.get(child);
+  }
+  function rememberFork(parent, child) {
+    if (disposed || typeof parent !== 'string' || !parent || typeof child !== 'string' || !child || parent === child) return;
+    forkParents.set(child, parent);
+    try { window.localStorage.setItem(forkKey + child, parent); } catch { /* memory only */ }
+    schedule();
+  }
+  function storageChanged(event) {
+    if (event.key !== null && !event.key.startsWith(forkKey)) return;
+    if (event.key === null) forkParents.clear();
+    else forkParents.delete(event.key.slice(forkKey.length));
+    schedule();
+  }
+  // There is no public fork-completed subscription. Observe the documented
+  // onCreated seam on this Client instance only; never initiate a Fork, replace
+  // a menu handler, change Host data, or override another plugin on teardown.
+  function observeForks() {
+    if (!sessions?.list) return;
+    try {
+      const service = sessions;
+      let observing = true;
+      const original = service.fork;
+      if (typeof original !== 'function') return;
+      const own = Object.getOwnPropertyDescriptor(service, 'fork');
+      if (own && (!('value' in own) || !own.writable)) return;
+      function observed(opts, ...rest) {
+        if (!observing || !opts || typeof opts.sessionId !== 'string') return original.call(this, opts, ...rest);
+        const parent = opts.sessionId;
+        return original.call(this, { ...opts, onCreated(child) {
+          if (observing) rememberFork(parent, child);
+          return opts.onCreated?.(child);
+        } }, ...rest);
+      }
+      Object.defineProperty(service, 'fork', own ? { ...own, value: observed }
+        : { value: observed, configurable: true, writable: true });
+      return () => {
+        observing = false;
+        if (Object.getOwnPropertyDescriptor(service, 'fork')?.value !== observed) return;
+        if (own) Object.defineProperty(service, 'fork', own);
+        else delete service.fork;
+      };
+    } catch { /* Read-only or incompatible service: preserve native behavior. */ }
   }
   function forkRows(ids, byId) {
     const members = new Set(ids);
     const parents = new Map();
     for (const id of ids) {
-      const parent = byId?.[id]?.parentId;
+      const summary = byId?.[id];
+      const parent = summary && summary.origin !== 'subagent' ? (summary.parentId ?? recordedParent(id)) : null;
       parents.set(id, typeof parent === 'string' && parent !== id && members.has(parent) ? parent : null);
     }
     const children = new Map(ids.map(id => [id, []]));
@@ -225,7 +300,7 @@ export function installNavigationFold(document, options = {}) {
       button.title = label;
     }
   }
-  function applyBranchRow(row, item, zh) {
+  function applyBranchRow({ row, unit }, item, zh) {
     if (!originalBranchAria.has(row)) {
       originalBranchAria.set(row, {
         level: row.getAttribute('aria-level'),
@@ -245,11 +320,13 @@ export function installNavigationFold(document, options = {}) {
     if (row.getAttribute('aria-level') !== level) row.setAttribute('aria-level', level);
     if (row.getAttribute('aria-posinset') !== String(item.posinset)) row.setAttribute('aria-posinset', String(item.posinset));
     if (row.getAttribute('aria-setsize') !== String(item.setsize)) row.setAttribute('aria-setsize', String(item.setsize));
-    row.toggleAttribute('data-dk-branch-hidden', item.hidden);
+    unit.toggleAttribute('data-dk-branch-hidden', item.hidden);
     ensureBranchToggle(row, item, zh);
   }
   function clearBranchRow(row) {
     const original = originalBranchAria.get(row);
+    if (!original) return;
+    originalBranchAria.delete(row);
     for (const name of ['data-dk-branch-row', 'data-dk-branch-depth', 'data-dk-branch-parent', 'data-dk-branch-hidden']) {
       row.removeAttribute(name);
     }
@@ -266,34 +343,22 @@ export function installNavigationFold(document, options = {}) {
     }
     for (const slot of row.querySelectorAll('[data-dk-branch-slot]')) slot.removeAttribute('data-dk-branch-slot');
   }
-  function restoreSectionOrder(section, original) {
-    if (!original || !section.isConnected) return;
-    const header = directChild(section, 'workspace:');
-    if (!header) return;
-    const anchor = sectionAnchor(section, header);
-    const present = new Set([...section.children].filter(child => sessionIdOf(child)));
-    for (const row of original) {
-      if (!present.has(row) || row.parentElement !== section) continue;
-      if (anchor) section.insertBefore(row, anchor);
-      else section.append(row);
+  function clearSection(section, parsed) {
+    const original = originalBranchOrder.get(section);
+    if (!original) return;
+    originalBranchOrder.delete(section);
+    for (const { unit, row } of original) {
+      clearBranchRow(row);
+      unit.removeAttribute('data-dk-branch-hidden');
     }
-  }
-  function clearSection(section, restoreOrder) {
-    for (const row of [...section.children].filter(child => sessionIdOf(child))) clearBranchRow(row);
     section.removeAttribute('data-dk-branch-tree');
-    if (restoreOrder) {
-      const original = originalBranchOrder.get(section);
-      originalBranchOrder.delete(section);
-      restoreSectionOrder(section, original);
-    }
+    // Only restore within a still-recognizable run, never across a host control.
+    if (!parsed || !section.isConnected) return;
+    const present = new Set([...parsed.entries.values()].map(entry => entry.unit));
+    for (const { unit } of original) if (present.has(unit)) section.insertBefore(unit, parsed.anchor);
   }
   function clearBranches(restoreOrder) {
-    for (const row of document.querySelectorAll('[data-dk-branch-row]')) clearBranchRow(row);
-    for (const section of document.querySelectorAll('[data-dk-branch-tree]')) section.removeAttribute('data-dk-branch-tree');
-    if (restoreOrder) {
-      for (const [section, original] of originalBranchOrder) restoreSectionOrder(section, original);
-    }
-    originalBranchOrder.clear();
+    for (const section of originalBranchOrder.keys()) clearSection(section, restoreOrder && readSection(section));
   }
   function enhanceBranches() {
     if (disposed || !binding) {
@@ -314,47 +379,48 @@ export function installNavigationFold(document, options = {}) {
       clearBranches(true);
       return;
     }
-    const sections = [...new Set([...root.querySelectorAll('[data-row-key^="workspace:"]')]
-      .map(header => header.parentElement)
-      .filter(Boolean))];
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
-    let applied = false;
+    const activeSections = new Set();
+    const sections = [...root.children];
     for (const section of sections) {
-      const header = directChild(section, 'workspace:');
-      const elements = [...section.children].filter(child => sessionIdOf(child));
-      if (!header || elements.length === 0) {
-        clearSection(section, true);
-        continue;
-      }
-      const ids = elements.map(sessionIdOf);
-      const rowById = new Map(elements.map(element => [sessionIdOf(element), element]));
-      const items = forkRows(ids, snapshot.byId);
+      const parsed = readSection(section);
+      if (!parsed) continue;
+      const { entries, anchor, nested } = parsed;
+      if (nested) sections.push(...nested.children);
+      const items = forkRows([...entries.keys()], snapshot.byId);
       if (!items.some(item => item.depth > 0 || item.hasChildren)) {
-        clearSection(section, true);
+        clearSection(section, parsed);
         continue;
       }
-      if (!originalBranchOrder.has(section)) originalBranchOrder.set(section, elements.slice());
-      const desired = items.map(item => rowById.get(item.id)).filter(Boolean);
-      const current = [...section.children].filter(child => sessionIdOf(child));
-      if (desired.length !== current.length || desired.some((element, index) => element !== current[index])) {
-        const anchor = sectionAnchor(section, header);
-        for (const element of desired) {
-          if (anchor) section.insertBefore(element, anchor);
-          else section.append(element);
+      activeSections.add(section);
+      const current = [...entries.values()];
+      const original = originalBranchOrder.get(section);
+      if (!original) originalBranchOrder.set(section, current);
+      else {
+        // React may replace an anchor or a whole unit. Don't keep references
+        // to retired rows or leave our hidden marker on their former wrappers.
+        const pending = new Map(current.map(entry => [entry.unit, entry]));
+        const retained = [];
+        for (const { unit, row } of original) {
+          const next = pending.get(unit);
+          if (next?.row !== row) {
+            clearBranchRow(row);
+            unit.removeAttribute('data-dk-branch-hidden');
+          }
+          if (next) retained.push(next);
+          pending.delete(unit);
         }
+        originalBranchOrder.set(section, [...retained, ...pending.values()]);
       }
-      for (const item of items) {
-        const element = rowById.get(item.id);
-        if (element) applyBranchRow(element, item, zh);
+      if (items.some((item, i) => entries.get(item.id) !== current[i])) {
+        for (const item of items) section.insertBefore(entries.get(item.id).unit, anchor);
       }
-      if (!section.hasAttribute('data-dk-branch-tree')) section.setAttribute('data-dk-branch-tree', '');
-      applied = true;
+      for (const item of items) applyBranchRow(entries.get(item.id), item, zh);
+      section.setAttribute('data-dk-branch-tree', '');
     }
-    const knownSections = new Set(sections);
-    for (const stale of root.querySelectorAll('[data-dk-branch-tree]')) {
-      if (!knownSections.has(stale)) clearSection(stale, true);
+    for (const section of originalBranchOrder.keys()) {
+      if (!activeSections.has(section)) clearSection(section, null);
     }
-    if (!applied) clearBranches(true);
   }
   function attach(next) {
     const spacer = document.createElement('span');
@@ -503,12 +569,29 @@ export function installNavigationFold(document, options = {}) {
     )) return;
     schedule();
   });
-  let unsubscribeSessions = null;
-  if (sessions?.list?.subscribe) {
-    try {
-      unsubscribeSessions = sessions.list.subscribe(schedule);
-    } catch { /* Session projection is optional; the native list still works. */ }
+  let unbind;
+  function bindSessions(service) {
+    if (disposed) return () => {};
+    unbind?.();
+    sessions = service;
+    const stopObservingForks = observeForks();
+    let unsubscribe;
+    try { unsubscribe = service?.list?.subscribe?.(schedule); } catch { /* Session projection is optional. */ }
+    const release = () => {
+      if (unbind !== release) return;
+      unbind = undefined;
+      sessions = undefined;
+      try { stopObservingForks?.(); } catch { /* The instance may now be read-only. */ }
+      try { unsubscribe?.(); } catch { /* Subscription may already be gone. */ }
+      schedule();
+    };
+    unbind = release;
+    schedule();
+    return release;
   }
+  if (options.sessions) bindSessions(options.sessions);
+  options.onBindSessions?.(bindSessions);
+  window.addEventListener('storage', storageChanged);
   sync();
   observer.observe(document.body, {
     childList: true,
@@ -526,8 +609,8 @@ export function installNavigationFold(document, options = {}) {
     if (disposed) return;
     disposed = true;
     observer.disconnect();
-    try { unsubscribeSessions?.(); } catch { /* subscription may already be gone */ }
-    unsubscribeSessions = null;
+    window.removeEventListener('storage', storageChanged);
+    unbind?.();
     detach();
     style.remove();
     if (document[instanceKey] === dispose) delete document[instanceKey];

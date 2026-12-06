@@ -70,6 +70,7 @@ function snapshotOf(rows) {
       title: row.title ?? row.id,
       displayTitle: row.title ?? row.id,
       ...(row.parentId === undefined ? {} : { parentId: row.parentId }),
+      ...(row.origin === undefined ? {} : { origin: row.origin }),
       running: false,
       blank: false,
       updatedAt: 0,
@@ -79,7 +80,7 @@ function snapshotOf(rows) {
 }
 
 function setup(rows, options = {}) {
-  const sessions = makeSessions(rows);
+  const sessions = options.sessions ?? makeSessions(rows);
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
     #sidebar{font:14px/20px sans-serif}
     [data-dk-branch-hidden]{display:none!important}
@@ -288,9 +289,15 @@ test('父会话归档后，仍可见的子会话回到根级并可正常打开',
   } finally { dispose(); dom.window.close(); }
 });
 
-test('构建产物从宿主 Context 取得 sessions 数据并渲染分支树', async () => {
-  const sessions = makeSessions(forkRows);
-  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${sidebarMarkup(forkRows)}</body></html>`, {
+test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显示分支', async () => {
+  const parent = { id: 'parent' }, child = { id: 'child' };
+  const sessions = makeSessions([parent]);
+  sessions.fork = async opts => {
+    sessions.update([child, parent]);
+    opts.onCreated?.(child.id);
+    return child.id;
+  };
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${sidebarMarkup([parent])}</body></html>`, {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   });
@@ -302,15 +309,38 @@ test('构建产物从宿主 Context 取得 sessions 数据并渲染分支树', a
       window: { __ModuleLoader__: { load(definition) { client = definition.factory(); } } },
       document: dom.window.document,
     });
+    const document = dom.window.document;
+    const group = document.querySelector('.group-section');
+    for (const element of [...group.children]) {
+      const card = document.createElement('span');
+      element.before(card);
+      card.append(element);
+    }
+    let provideSessions;
     client.apply({
-      get(name) { return name === 'sessions' ? sessions : undefined; },
+      inject(names, run) {
+        assert.deepEqual([...names], ['sessions']);
+        provideSessions = () => run({ sessions, effect(start) { disposers.push(start()); } });
+      },
       effect(start) { disposers.push(start()); },
     });
-    assert.deepEqual(order(dom.window.document), ['a', 'd', 'b', 'c']);
-    assert.ok(toggle(dom.window.document, 'a'));
-    assert.equal(row(dom.window.document, 'c').getAttribute('aria-level'), '3');
+    assert.ok(document.querySelector('[data-dk-panel-switcher]'), '服务未就绪时标签仍可用');
+    assert.equal(typeof provideSessions, 'function', '服务晚于插件加载时也能接入');
+    const nativeFork = sessions.fork;
+    provideSessions();
+    assert.equal(await sessions.fork({ sessionId: parent.id, increaseTitle: true }), child.id);
+    group.children[1].insertAdjacentHTML('beforebegin', `<span>${sessionRow(child)}</span>`);
+    await nextDomUpdate(dom.window);
+    assert.deepEqual(order(document), ['parent', 'child']);
+    assert.ok(toggle(document, parent.id));
+    assert.equal(row(document, child.id).getAttribute('aria-level'), '2');
+    disposers.pop()(); // retire just the sessions service, not the sidebar plugin
+    await nextDomUpdate(dom.window);
+    assert.equal(sessions.fork, nativeFork);
+    assert.equal(toggle(document, parent.id), null);
+    assert.ok(document.querySelector('[data-dk-panel-switcher]'));
   } finally {
-    for (const dispose of disposers) dispose();
+    for (const dispose of disposers.reverse()) dispose();
     dom.window.close();
   }
 });
@@ -343,7 +373,80 @@ test('一个分组失去子节点时只恢复该分组，其他分组仍保持�
   } finally { dispose(); dom.window.close(); }
 });
 
-test('原生 Fork 新增子行后自动挂到父会话下', async () => {
+// regression (small), #1: rc.5's native Fork reports the child in onCreated,
+// before renaming it; its list projection has no parentId. This stand-in
+// exposes only those public session operations, not history or private state.
+test('原生 Fork 不提供 parentId 时按创建回调关联，重新启用后仍可折叠', async () => {
+  const initial = [{ id: 'source', title: 'Plan' }, { id: 'unrelated', title: 'Plan (1)' }];
+  const child = { id: 'created', title: 'Renamed' };
+  const sessions = makeSessions(initial);
+  const { promise, resolve } = Promise.withResolvers();
+  const native = function (opts) {
+    assert.equal(this, sessions);
+    assert.equal(opts.allowMigration, false);
+    sessions.update([child, ...initial]);
+    opts.onCreated(child.id);
+    return promise;
+  };
+  // In the real ClientSessions service fork is a prototype method.
+  Object.setPrototypeOf(sessions, { fork: native });
+  const { dom, document, dispose } = setup(initial, { sessions });
+  let stop = dispose;
+  try {
+    let notified;
+    const result = sessions.fork({ sessionId: 'source', allowMigration: false, onCreated: id => { notified = id; } });
+    document.querySelector('.group-section').insertAdjacentHTML('beforeend', sessionRow(child));
+    assert.equal(result, promise, '仍返回原生 promise');
+    assert.equal(notified, child.id, '保留调用方的通知');
+    await nextDomUpdate(dom.window);
+    assert.ok(toggle(document, 'source'), '创建后无需等待改名或出现 parentId');
+    toggle(document, 'source').click();
+    assert.equal(hidden(document, child.id), true);
+    assert.equal(hidden(document, 'unrelated'), false, '相似标题不算分支');
+    resolve(child.id);
+    assert.equal(await result, child.id);
+    dispose();
+    assert.equal(sessions.fork, native);
+    assert.equal(Object.hasOwn(sessions, 'fork'), false);
+    stop = installNavigationFold(document, { sessions });
+    assert.ok(toggle(document, 'source'));
+    assert.equal(row(document, child.id).getAttribute('aria-level'), '2');
+  } finally { stop(); dom.window.close(); }
+});
+
+// spec (small), #1: don't absorb a native failure or record after unload.
+test('原生 Fork 异常照常交给调用方，停用后的迟到回调不写入关系', async () => {
+  const initial = [{ id: 'source' }, { id: 'other' }];
+  const sessions = makeSessions(initial);
+  const failure = new Error('Fork failed');
+  let complete;
+  sessions.fork = opts => { complete = opts.onCreated; return Promise.reject(failure); };
+  const { dom, document, dispose } = setup(initial, { sessions });
+  let stop = dispose;
+  try {
+    let notified;
+    await assert.rejects(sessions.fork({ sessionId: 'source', onCreated: id => { notified = id; } }), e => e === failure);
+    assert.equal(toggle(document, 'source'), null);
+    // A later consumer may keep the wrapper; disposing must not clobber it.
+    const replacement = () => {};
+    sessions.fork = replacement;
+    dispose();
+    assert.equal(sessions.fork, replacement);
+    complete('other');
+    assert.equal(notified, 'other');
+    stop = installNavigationFold(document, { sessions });
+    assert.equal(toggle(document, 'source'), null);
+  } finally { stop(); dom.window.close(); }
+});
+
+// regression (small), #1: rc.5 also uses parentId for subagent ownership.
+test('子智能体的父 ID 不表示普通 Fork', () => {
+  const { dom, document, dispose } = setup([{ id: 'lead' }, { id: 'worker', parentId: 'lead', origin: 'subagent' }]);
+  try { assert.equal(toggle(document, 'lead'), null); }
+  finally { dispose(); dom.window.close(); }
+});
+
+test('宿主列表新增带历史父 ID 的会话后自动挂到父会话下', async () => {
   const { dom, document, sessions, dispose } = setup([
     { id: 'a', title: 'A' },
     { id: 'b', parentId: 'a', title: 'B' },
