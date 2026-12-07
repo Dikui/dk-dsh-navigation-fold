@@ -6,10 +6,11 @@ import { runInNewContext } from 'node:vm';
 
 import { installNavigationFold } from '../src/navigation-fold.js';
 
-// Contract: sessions that are running, waiting for the user, or finished while
-// the user was elsewhere appear above the workspace list. A click opens that
-// session through the workspace service; the strip leaves the layout without a
-// trace when nothing needs attention and when the plugin is disposed.
+// Contract: manually pinned sessions, sessions that are running, sessions
+// waiting for the user, and sessions finished while the user was elsewhere
+// appear above the workspace list. A click opens that session through the
+// workspace service; the strip leaves the layout without a trace when nothing
+// needs attention and when the plugin is disposed.
 
 function sessionRow(id, title) {
   return `<div data-row-key="session:${id}" role="treeitem" tabindex="0">
@@ -74,6 +75,24 @@ function makeSessions(rows) {
   };
 }
 
+function makeWorkspaces({ pinned = [], archived = [] } = {}) {
+  const listeners = new Set();
+  let state = { items: [], pinnedSessionIds: [...pinned], archivedSessionIds: [...archived] };
+  return {
+    list: {
+      getSnapshot: () => state,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    set(next) {
+      state = { ...state, ...next };
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
 function makeAttention() {
   const listeners = new Set();
   const opened = [];
@@ -105,10 +124,11 @@ function rowsFixture() {
   ];
 }
 
-function setup({ rows = rowsFixture(), statuses = {}, delayed = false } = {}) {
+function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
+  const workspaces = makeWorkspaces({ pinned, archived });
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
     #sidebar{font:14px/20px sans-serif;--dsh-sidebar-row-padding:12px;--dsh-sidebar-label-gap:6px}
   </style></head><body>${sidebarMarkup()}</body></html>`, {
@@ -117,10 +137,15 @@ function setup({ rows = rowsFixture(), statuses = {}, delayed = false } = {}) {
   });
   const { document } = dom.window;
   let bind;
+  let bindWorkspaces;
   const dispose = installNavigationFold(document, delayed
-    ? { sessions, onBindAttention(next) { bind = next; } }
-    : { sessions, attention });
-  return { dom, document, sessions, attention, dispose, bind };
+    ? {
+      sessions,
+      onBindAttention(next) { bind = next; },
+      onBindWorkspaces(next) { bindWorkspaces = next; },
+    }
+    : { sessions, attention, workspaces });
+  return { dom, document, sessions, attention, workspaces, dispose, bind, bindWorkspaces };
 }
 
 function strip(document) {
@@ -160,7 +185,7 @@ test('运行中与未读会话置顶在列表上方，按最近更新排序', ()
     assert.equal(element.previousElementSibling.id, 'workspace-header');
     assert.equal(element.nextElementSibling.id, 'workspace-list');
     assert.equal(element.getAttribute('role'), 'group');
-    assert.equal(element.getAttribute('aria-label'), '待确认、运行中与未读会话');
+    assert.equal(element.getAttribute('aria-label'), '置顶、待确认、运行中与未读会话');
     assert.deepEqual(headings(document), ['运行中 2', '未读 1']);
     assert.deepEqual(groups(document), ['running', 'unread'], '状态分组，顺序与优先级一致');
     assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')),
@@ -176,6 +201,71 @@ test('运行中与未读会话置顶在列表上方，按最近更新排序', ()
     assert.equal(hidden(document), false);
     // Native rows are untouched.
     assert.equal(document.querySelectorAll('[data-row-key^="session:"]').length, 4);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('手动置顶的会话在关注栏单独成组，优先于状态分组', () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: {
+      'run-new': { running: true },
+      'run-old': { running: true },
+      'done-1': { completionUnread: true },
+    },
+    pinned: ['idle-1', 'run-old'],
+  });
+  try {
+    assert.deepEqual(headings(document), ['置顶 2', '运行中 1', '未读 1']);
+    assert.deepEqual(groups(document), ['pinned', 'running', 'unread']);
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')),
+      ['idle-1', 'run-old', 'run-new', 'done-1'],
+      '置顶组内按最近置顶排序，置顶会话不再重复进入状态组');
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-state')),
+      ['pinned', 'running', 'running', 'unread'], '置顶行仍用圆点显示当前状态');
+    assert.equal(strip(document).getAttribute('aria-label'), '置顶、待确认、运行中与未读会话');
+    rows(document)[0].click();
+    assert.deepEqual(attention.opened, ['idle-1']);
+    assert.equal(document.querySelectorAll('[data-row-key^="session:"]').length, 4,
+      '原生工作区分组行保持不动');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('取消置顶或归档后置顶分组实时消失，状态分组接管', async () => {
+  const { dom, document, workspaces, dispose } = setup({
+    statuses: { 'run-old': { running: true } },
+    pinned: ['idle-1', 'run-old'],
+  });
+  try {
+    assert.deepEqual(headings(document), ['置顶 2']);
+    workspaces.set({ pinnedSessionIds: [] });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['运行中 1']);
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')), ['run-old']);
+    workspaces.set({ pinnedSessionIds: ['idle-1'] });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+    workspaces.set({ archivedSessionIds: ['idle-1'] });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['运行中 1'], '归档的置顶会话不显示，其他状态分组照常');
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')), ['run-old']);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('onBindWorkspaces 晚绑定后出现置顶分组，解绑后恢复状态分组', async () => {
+  const { dom, document, attention, dispose, bind, bindWorkspaces } = setup({ delayed: true });
+  try {
+    attention.set({ 'run-new': { running: true } });
+    const releaseAttention = bind({ status: attention.status, openSession: id => attention.openSession(id) });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['运行中 1']);
+    const releaseWorkspaces = bindWorkspaces(makeWorkspaces({ pinned: ['idle-1'] }));
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+    releaseWorkspaces();
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['运行中 1']);
+    releaseAttention();
+    await settle(dom.window);
+    assert.equal(hidden(document), true);
   } finally { dispose(); dom.window.close(); }
 });
 
@@ -278,7 +368,7 @@ test('英文界面用英文说明与计数', async () => {
     document.documentElement.lang = 'en';
     await settle(dom.window);
     assert.deepEqual(headings(document), ['1 running', '1 unread']);
-    assert.equal(strip(document).getAttribute('aria-label'), 'Waiting, running and unread sessions');
+    assert.equal(strip(document).getAttribute('aria-label'), 'Pinned, waiting, running and unread sessions');
   } finally { dispose(); dom.window.close(); }
 });
 
@@ -325,6 +415,7 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   const sessions = makeSessions(fixture);
   const attention = makeAttention();
   attention.set({ 'run-new': { running: true }, 'done-1': { completionUnread: true } });
+  const workspaces = makeWorkspaces({ pinned: ['idle-1'] });
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${sidebarMarkup()}</body></html>`, {
     url: 'http://localhost/', pretendToBeVisual: true,
   });
@@ -339,6 +430,7 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   const disposers = [];
   const services = {
     sessions,
+    workspaces,
     uiSession: { sessionStatus: attention.status },
     uiWorkspace: { openSession: id => attention.openSession(id) },
   };
@@ -353,9 +445,9 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     });
     await settle(dom.window);
     assert.ok(strip(document));
-    assert.deepEqual(headings(document), ['运行中 1', '未读 1']);
+    assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
     rows(document)[0].click();
-    assert.deepEqual(attention.opened, ['run-new']);
+    assert.deepEqual(attention.opened, ['idle-1']);
     for (const stop of disposers.splice(0).reverse()) stop();
     assert.equal(strip(document), null);
     assert.equal(document.querySelector('[data-dk-panel-hidden]'), null);

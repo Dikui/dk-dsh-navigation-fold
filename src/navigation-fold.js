@@ -4,11 +4,13 @@
  * no longer push the other group's heading around. This is a structural adapter
  * for the shipped sidebar DOM, not an official sidebar extension contract.
  * @param {Document} document
- * @param {{sessions?: object, attention?: object,
+ * @param {{sessions?: object, attention?: object, workspaces?: object,
  *   onBindSessions?: (bind: (service: object) => () => void) => void,
- *   onBindAttention?: (bind: (services: object) => () => void) => void}} [options] - Supply the session service
- *   (list titles, Fork links) and the attention service (`{status, openSession}`) directly, or bind them for the
- *   lifetime of their Cordis scope. Without the attention service the strip is simply absent.
+ *   onBindAttention?: (bind: (services: object) => () => void) => void,
+ *   onBindWorkspaces?: (bind: (service: object) => () => void) => void}} [options] - Supply the session
+ *   service (list titles, Fork links), the attention service (`{status, openSession}`), and the workspace
+ *   registry (pinned ids) directly, or bind them for the lifetime of their Cordis scope. Without the
+ *   attention service the strip is simply absent; without pinned ids it keeps its status groups.
  * @returns {() => void} Restore the original sidebar and remove the enhancement.
  */
 export function installNavigationFold(document, options = {}) {
@@ -20,6 +22,10 @@ export function installNavigationFold(document, options = {}) {
   // status feed is optional, so a host without it keeps the original sidebar.
   let attention;
   let unbindAttention;
+  // Manually pinned Sessions are registry state, not a status: without the
+  // workspace service the strip keeps working from the status feed alone.
+  let workspaceService;
+  let unbindWorkspaces;
   // The host may re-apply a client plugin without disposing the previous run
   // (reload, re-enable, hot update), and every run would stack its own switch
   // above the same sidebar. Take over from that run instead of doubling up.
@@ -71,11 +77,11 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-branch-toggle] svg{display:block;width:14px;height:14px;pointer-events:none}
 [data-dk-branch-toggle]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:1px}
 [data-dk-branch-hidden]{display:none!important}
-/* Attention strip: sessions that are running, waiting for you, or finished
-   while you were elsewhere. It sits between the title row and the workspace
-   list, and leaves the layout when nothing needs attention. Each state gets
-   its own group, and rows copy the native 32px row so their titles line up
-   with the folder and session labels below. */
+/* Attention strip: manually pinned sessions plus sessions that are running,
+   waiting for you, or finished while you were elsewhere. It sits between the
+   title row and the workspace list, and leaves the layout when nothing needs
+   attention. Each state gets its own group, and rows copy the native 32px row
+   so their titles line up with the folder and session labels below. */
 [data-dk-attention-strip]{display:flex;flex-direction:column;flex:none;min-width:0;box-sizing:border-box;margin:4px 0 2px;padding:0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.18))}
 [data-dk-attention-strip][data-dk-attention-hidden]{display:none!important}
 [data-dk-attention-rows]{display:flex;flex-direction:column;max-height:200px;margin-bottom:4px;overflow-y:auto;overscroll-behavior:contain}
@@ -545,7 +551,38 @@ export function installNavigationFold(document, options = {}) {
     }
     return strip;
   }
-  function attentionItems(statuses) {
+  function pinnedItems(statuses) {
+    let snapshot;
+    try { snapshot = workspaceService?.list?.getSnapshot?.(); } catch { snapshot = undefined; }
+    const pinnedIds = Array.isArray(snapshot?.pinnedSessionIds) ? snapshot.pinnedSessionIds : [];
+    if (pinnedIds.length === 0) return [];
+    const archived = new Set(Array.isArray(snapshot?.archivedSessionIds) ? snapshot.archivedSessionIds : []);
+    const byId = sessions?.list?.getSnapshot?.()?.byId ?? {};
+    const statusById = new Map();
+    statuses?.forEach?.((status, id) => statusById.set(id, status));
+    const items = [];
+    const seen = new Set();
+    // The registry lists pins most recently pinned first: that is the order the
+    // user created, so it wins over update time inside the pinned group.
+    for (const id of pinnedIds) {
+      if (typeof id !== 'string' || seen.has(id) || archived.has(id)) continue;
+      seen.add(id);
+      const summary = byId[id];
+      if (!summary || summary.origin === 'subagent' || summary.blank) continue;
+      const title = `${summary.displayTitle ?? summary.title ?? ''}`.trim();
+      if (!title) continue;
+      const status = statusById.get(id);
+      // The dot still reports the Session's current state; only the grouping
+      // moves to the pinned section.
+      let state = 'pinned';
+      if (status?.pendingInteraction) state = 'pending';
+      else if (status?.running) state = 'running';
+      else if (status?.completionUnread) state = 'unread';
+      items.push({ id, title, state, updatedAt: Number(summary.updatedAt) || 0 });
+    }
+    return items;
+  }
+  function attentionItems(statuses, excluded) {
     const snapshot = sessions?.list?.getSnapshot?.();
     const byId = snapshot?.byId ?? {};
     const waiting = [];
@@ -553,7 +590,7 @@ export function installNavigationFold(document, options = {}) {
     const unread = [];
     const seen = new Set();
     statuses?.forEach?.((status, id) => {
-      if (!status || typeof id !== 'string' || seen.has(id)) return;
+      if (!status || typeof id !== 'string' || seen.has(id) || excluded?.has(id)) return;
       seen.add(id);
       const summary = byId[id];
       // Subagent sessions run while their parent is open, and the sidebar has
@@ -576,11 +613,16 @@ export function installNavigationFold(document, options = {}) {
     const element = ensureStrip(workspace);
     let statuses;
     try { statuses = attention?.status?.getSnapshot?.(); } catch { statuses = undefined; }
-    const { waiting, running, unread } = attentionItems(statuses);
+    // A Session belongs to one group only: an explicit pin takes precedence
+    // over its current status, which still colours the row's dot.
+    const pinned = pinnedItems(statuses);
+    const pinnedIds = new Set(pinned.map(item => item.id));
+    const { waiting, running, unread } = attentionItems(statuses, pinnedIds);
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
-    // Waiting for the user first (it blocks work), then live work, then what
-    // finished while the user was elsewhere. Each state is its own group.
+    // Pins first, then waiting for the user (it blocks work), then live work,
+    // then what finished while the user was elsewhere.
     const groups = [
+      ['pinned', zh ? '置顶' : 'pinned', pinned],
       ['waiting', zh ? '待确认' : 'waiting', waiting],
       ['running', zh ? '运行中' : 'running', running],
       ['unread', zh ? '未读' : 'unread', unread],
@@ -623,7 +665,7 @@ export function installNavigationFold(document, options = {}) {
       }
       stripRows.replaceChildren(fragment);
     }
-    const label = zh ? '待确认、运行中与未读会话' : 'Waiting, running and unread sessions';
+    const label = zh ? '置顶、待确认、运行中与未读会话' : 'Pinned, waiting, running and unread sessions';
     if (element.getAttribute('aria-label') !== label) element.setAttribute('aria-label', label);
     const hidden = searching || rows.length === 0;
     if (element.hasAttribute('data-dk-attention-hidden') !== hidden) {
@@ -742,6 +784,24 @@ export function installNavigationFold(document, options = {}) {
     return release;
   }
   if (options.sessions) bindSessions(options.sessions);
+  function bindWorkspaces(service) {
+    if (disposed) return () => {};
+    unbindWorkspaces?.();
+    workspaceService = service;
+    let unsubscribe;
+    try { unsubscribe = service?.list?.subscribe?.(schedule); } catch { /* Pin registry is optional. */ }
+    const release = () => {
+      if (unbindWorkspaces !== release) return;
+      unbindWorkspaces = undefined;
+      workspaceService = undefined;
+      try { unsubscribe?.(); } catch { /* Subscription may already be gone. */ }
+      schedule();
+    };
+    unbindWorkspaces = release;
+    schedule();
+    return release;
+  }
+  if (options.workspaces) bindWorkspaces(options.workspaces);
   function bindAttention(services) {
     if (disposed) return () => {};
     unbindAttention?.();
@@ -762,6 +822,7 @@ export function installNavigationFold(document, options = {}) {
   if (options.attention) bindAttention(options.attention);
   options.onBindSessions?.(bindSessions);
   options.onBindAttention?.(bindAttention);
+  options.onBindWorkspaces?.(bindWorkspaces);
   window.addEventListener('storage', storageChanged);
   sync();
   observer.observe(document.body, {
@@ -783,6 +844,7 @@ export function installNavigationFold(document, options = {}) {
     window.removeEventListener('storage', storageChanged);
     unbind?.();
     unbindAttention?.();
+    unbindWorkspaces?.();
     detach();
     style.remove();
     if (document[instanceKey] === dispose) delete document[instanceKey];
