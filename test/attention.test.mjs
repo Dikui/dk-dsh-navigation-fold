@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { JSDOM } from 'jsdom';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+
+import { installNavigationFold } from '../src/navigation-fold.js';
+
+// Contract: sessions that are running, waiting for the user, or finished while
+// the user was elsewhere appear above the workspace list. A click opens that
+// session through the workspace service; the strip leaves the layout without a
+// trace when nothing needs attention and when the plugin is disposed.
+
+function sessionRow(id, title) {
+  return `<div data-row-key="session:${id}" role="treeitem" tabindex="0">
+    <span data-title="">${title}</span>
+  </div>`;
+}
+
+function sidebarMarkup() {
+  return `<div id="sidebar" style="width:260px">
+    <div data-window-drag="true"><button data-sidebar-toggle="true" type="button">整个侧栏开关</button></div>
+    <div data-window-drag="true" id="logo">deepseek HARNESS</div>
+    <nav aria-label="功能入口"><button type="button">插件</button></nav>
+    <div id="workspaces"><div data-slot="sidebar.workspaces" style="display:contents"><div id="workspace-browser">
+      <div id="workspace-header">
+        <span id="workspace-label">工作区</span>
+        <div><div><button id="workspace-search" aria-label="搜索会话" aria-expanded="false">搜索</button><input type="text" tabindex="-1"></div></div>
+      </div>
+      <div id="workspace-list" role="tree">
+        ${sessionRow('run-new', '重构登录模块')}
+        ${sessionRow('run-old', '设计评审')}
+        ${sessionRow('done-1', '迁移文档')}
+        ${sessionRow('idle-1', '空闲会话')}
+      </div>
+    </div></div></div>
+    <div id="settings">设置</div>
+  </div>`;
+}
+
+function snapshotOf(rows) {
+  const ids = rows.map(row => row.id);
+  const byId = {};
+  for (const row of rows) {
+    byId[row.id] = {
+      id: row.id,
+      title: row.title,
+      displayTitle: row.title,
+      ...(row.parentId === undefined ? {} : { parentId: row.parentId }),
+      ...(row.origin === undefined ? {} : { origin: row.origin }),
+      running: false,
+      blank: false,
+      updatedAt: row.updatedAt ?? 0,
+    };
+  }
+  return { ids, byId, phase: 'ready', projectionsBySession: {} };
+}
+
+function makeSessions(rows) {
+  const listeners = new Set();
+  let state = snapshotOf(rows);
+  return {
+    list: {
+      getSnapshot: () => state,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    update(next) {
+      state = snapshotOf(next);
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+function makeAttention() {
+  const listeners = new Set();
+  const opened = [];
+  let state = new Map();
+  return {
+    status: {
+      getSnapshot: () => state,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    opened,
+    openSession(id) { opened.push(id); },
+    set(entries) {
+      state = new Map(Object.entries(entries));
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+// Set via a factory so each test owns its rows and statuses.
+function rowsFixture() {
+  return [
+    { id: 'run-new', title: '重构登录模块', updatedAt: 9 },
+    { id: 'run-old', title: '设计评审', updatedAt: 1 },
+    { id: 'done-1', title: '迁移文档', updatedAt: 5 },
+    { id: 'idle-1', title: '空闲会话', updatedAt: 2 },
+  ];
+}
+
+function setup({ rows = rowsFixture(), statuses = {}, delayed = false } = {}) {
+  const sessions = makeSessions(rows);
+  const attention = makeAttention();
+  attention.set(statuses);
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
+    #sidebar{font:14px/20px sans-serif;--dsh-sidebar-row-padding:12px;--dsh-sidebar-label-gap:6px}
+  </style></head><body>${sidebarMarkup()}</body></html>`, {
+    url: 'http://localhost/',
+    pretendToBeVisual: true,
+  });
+  const { document } = dom.window;
+  let bind;
+  const dispose = installNavigationFold(document, delayed
+    ? { sessions, onBindAttention(next) { bind = next; } }
+    : { sessions, attention });
+  return { dom, document, sessions, attention, dispose, bind };
+}
+
+function strip(document) {
+  return document.querySelector('[data-dk-attention-strip]');
+}
+function rows(document) {
+  return [...document.querySelectorAll('[data-dk-attention-row]')];
+}
+function headings(document) {
+  return [...document.querySelectorAll('[data-dk-attention-heading]')].map(element => element.textContent);
+}
+function groups(document) {
+  return [...document.querySelectorAll('[data-dk-attention-group]')]
+    .map(element => element.getAttribute('data-dk-attention-group'));
+}
+function hidden(document) {
+  const element = strip(document);
+  return !element || document.defaultView.getComputedStyle(element).display === 'none';
+}
+function settle(window) {
+  return new Promise(resolve => window.setTimeout(resolve, 0));
+}
+
+test('运行中与未读会话置顶在列表上方，按最近更新排序', () => {
+  const { dom, document, dispose } = setup({
+    statuses: {
+      'run-new': { running: true },
+      'run-old': { running: true },
+      'done-1': { completionUnread: true },
+      'idle-1': { running: false, completionUnread: false },
+    },
+  });
+  try {
+    const element = strip(document);
+    assert.ok(element);
+    // The strip sits between the title row and the list, not inside either.
+    assert.equal(element.previousElementSibling.id, 'workspace-header');
+    assert.equal(element.nextElementSibling.id, 'workspace-list');
+    assert.equal(element.getAttribute('role'), 'group');
+    assert.equal(element.getAttribute('aria-label'), '待确认、运行中与未读会话');
+    assert.deepEqual(headings(document), ['运行中 2', '未读 1']);
+    assert.deepEqual(groups(document), ['running', 'unread'], '状态分组，顺序与优先级一致');
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')),
+      ['run-new', 'run-old', 'done-1'], '组内按 updatedAt 降序，运行中在前');
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-state')),
+      ['running', 'running', 'unread']);
+    assert.equal(rows(document)[0].title, '重构登录模块');
+    assert.equal(rows(document)[0].querySelector('[data-dk-attention-slot] [data-dk-attention-dot]').getAttribute('aria-hidden'), 'true');
+    assert.equal(rows(document)[0].querySelector('[data-dk-attention-title]').textContent, '重构登录模块');
+    // Native row metrics: folder and session labels below sit on the same grid.
+    assert.equal(dom.window.getComputedStyle(rows(document)[0]).height, '32px');
+    assert.equal(dom.window.getComputedStyle(rows(document)[0]).fontSize, '14px');
+    assert.equal(hidden(document), false);
+    // Native rows are untouched.
+    assert.equal(document.querySelectorAll('[data-row-key^="session:"]').length, 4);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('没有需要关注的会话时整栏不占位', () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'idle-1': { running: false, completionUnread: false } },
+  });
+  try {
+    assert.ok(strip(document), '结构保留，避免反复创建');
+    assert.equal(rows(document).length, 0);
+    assert.deepEqual(headings(document), []);
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('点击行通过工作区服务打开会话，点标题文字同样生效', () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+  });
+  try {
+    rows(document)[0].click();
+    rows(document)[1].querySelector('[data-dk-attention-title]').click();
+    assert.deepEqual(attention.opened, ['run-new', 'done-1']);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('待确认排在运行中与未读之前，三段各自成组', () => {
+  const { dom, document, dispose } = setup({
+    statuses: {
+      'run-new': { running: true },
+      'run-old': { running: true, pendingInteraction: true },
+      'done-1': { completionUnread: true },
+      'idle-1': { running: false },
+    },
+  });
+  try {
+    assert.deepEqual(groups(document), ['waiting', 'running', 'unread']);
+    assert.deepEqual(headings(document), ['待确认 1', '运行中 1', '未读 1']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'pending');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('状态变化即时刷新，确认完成后回到运行中', async () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    assert.deepEqual(headings(document), ['运行中 1']);
+    attention.set({ 'run-new': { running: true, pendingInteraction: true } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['待确认 1'], '等待确认单独成组');
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'pending');
+    attention.set({ 'done-1': { completionUnread: true } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['未读 1']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-id'), 'done-1');
+    attention.set({});
+    await settle(dom.window);
+    assert.equal(rows(document).length, 0);
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('宿主展开搜索时隐藏，收起后恢复', async () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    const search = document.getElementById('workspace-search');
+    search.setAttribute('aria-expanded', 'true');
+    await settle(dom.window);
+    assert.equal(hidden(document), true, '搜索时列表被替换，关注栏不能挡住结果');
+    search.setAttribute('aria-expanded', 'false');
+    await settle(dom.window);
+    assert.equal(hidden(document), false);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('标题取自会话列表；子智能体与未知会话不进关注栏', () => {
+  const rowsWithSubagent = rowsFixture().concat({ id: 'sub-1', title: '子智能体', origin: 'subagent' });
+  const { dom, document, dispose } = setup({
+    rows: rowsWithSubagent,
+    statuses: {
+      'sub-1': { running: true },
+      'gone-1': { running: true },
+      'done-1': { completionUnread: true },
+    },
+  });
+  try {
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')), ['done-1'],
+      '子智能体没有侧栏行，未知会话没有标题');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('英文界面用英文说明与计数', async () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+  });
+  try {
+    document.documentElement.lang = 'en';
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['1 running', '1 unread']);
+    assert.equal(strip(document).getAttribute('aria-label'), 'Waiting, running and unread sessions');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('停用后恢复列表结构，不留关注栏标记', () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+  });
+  try {
+    assert.ok(strip(document));
+    dispose();
+    assert.equal(strip(document), null);
+    assert.equal(document.querySelector('[data-dk-attention-hidden]'), null);
+    assert.equal(document.querySelector('[data-dk-panel-switcher]'), null);
+    assert.equal(document.querySelector('[data-dk-panel-hidden]'), null);
+    const browser = document.getElementById('workspace-browser');
+    assert.deepEqual([...browser.children].map(child => child.id), ['workspace-header', 'workspace-list']);
+    assert.equal(document.querySelectorAll('[data-row-key^="session:"]').length, 4);
+    assert.notEqual(dom.window.getComputedStyle(document.querySelector('nav')).display, 'none');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('onBindAttention 绑定后才出现，解绑后隐藏（Cordis 注入契约）', async () => {
+  const { dom, document, attention, dispose, bind } = setup({ delayed: true });
+  try {
+    assert.ok(strip(document));
+    assert.equal(hidden(document), true, '没有绑定服务时不显示');
+    assert.equal(typeof bind, 'function');
+    attention.set({ 'run-new': { running: true } });
+    const release = bind({ status: attention.status, openSession: id => attention.openSession(id) });
+    await settle(dom.window);
+    assert.equal(hidden(document), false);
+    assert.deepEqual(headings(document), ['运行中 1']);
+    rows(document)[0].click();
+    assert.deepEqual(attention.opened, ['run-new']);
+    release();
+    await settle(dom.window);
+    assert.equal(hidden(document), true);
+    assert.equal(rows(document).length, 0);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('构建产物通过公开注入装配关注栏并可完全停用', async () => {
+  const fixture = rowsFixture();
+  const sessions = makeSessions(fixture);
+  const attention = makeAttention();
+  attention.set({ 'run-new': { running: true }, 'done-1': { completionUnread: true } });
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${sidebarMarkup()}</body></html>`, {
+    url: 'http://localhost/', pretendToBeVisual: true,
+  });
+  const { document } = dom.window;
+  let client;
+  const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  // Only the ModuleLoader/Context boundary is substituted, not the strip logic.
+  runInNewContext(code, {
+    window: { __ModuleLoader__: { load(definition) { client = definition.factory(); } } },
+    document,
+  });
+  const disposers = [];
+  const services = {
+    sessions,
+    uiSession: { sessionStatus: attention.status },
+    uiWorkspace: { openSession: id => attention.openSession(id) },
+  };
+  try {
+    client.apply({
+      effect(start) { disposers.push(start()); },
+      inject(names, activate) {
+        const scope = { effect(start) { disposers.push(start()); } };
+        for (const name of names) scope[name] = services[name];
+        activate(scope);
+      },
+    });
+    await settle(dom.window);
+    assert.ok(strip(document));
+    assert.deepEqual(headings(document), ['运行中 1', '未读 1']);
+    rows(document)[0].click();
+    assert.deepEqual(attention.opened, ['run-new']);
+    for (const stop of disposers.splice(0).reverse()) stop();
+    assert.equal(strip(document), null);
+    assert.equal(document.querySelector('[data-dk-panel-hidden]'), null);
+    assert.notEqual(dom.window.getComputedStyle(document.getElementById('workspace-list')).display, 'none');
+  } finally { for (const stop of disposers) stop(); dom.window.close(); }
+});

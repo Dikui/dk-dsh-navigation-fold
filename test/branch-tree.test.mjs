@@ -302,6 +302,8 @@ test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显�
     pretendToBeVisual: true,
   });
   const disposers = [];
+  const sessionDisposers = [];
+  const attentionDisposers = [];
   try {
     let client;
     const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
@@ -319,8 +321,13 @@ test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显�
     let provideSessions;
     client.apply({
       inject(names, run) {
-        assert.deepEqual([...names], ['sessions']);
-        provideSessions = () => run({ sessions, effect(start) { disposers.push(start()); } });
+        // Services may arrive in any order: the session list feeds the Fork
+        // tree, the attention strip binds separately from the status feed.
+        if (names.includes('sessions')) {
+          provideSessions = () => run({ sessions, effect(start) { sessionDisposers.push(start()); } });
+        } else {
+          run({ effect(start) { attentionDisposers.push(start()); } });
+        }
       },
       effect(start) { disposers.push(start()); },
     });
@@ -334,13 +341,13 @@ test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显�
     assert.deepEqual(order(document), ['parent', 'child']);
     assert.ok(toggle(document, parent.id));
     assert.equal(row(document, child.id).getAttribute('aria-level'), '2');
-    disposers.pop()(); // retire just the sessions service, not the sidebar plugin
+    sessionDisposers.pop()(); // retire just the sessions service, not the sidebar plugin
     await nextDomUpdate(dom.window);
     assert.equal(sessions.fork, nativeFork);
     assert.equal(toggle(document, parent.id), null);
     assert.ok(document.querySelector('[data-dk-panel-switcher]'));
   } finally {
-    for (const dispose of disposers.reverse()) dispose();
+    for (const dispose of [...disposers, ...sessionDisposers, ...attentionDisposers].reverse()) dispose();
     dom.window.close();
   }
 });
