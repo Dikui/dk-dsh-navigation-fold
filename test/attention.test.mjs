@@ -18,7 +18,25 @@ function sessionRow(id, title) {
   </div>`;
 }
 
-function sidebarMarkup() {
+function nativeRows() {
+  return `${sessionRow('run-new', '重构登录模块')}
+        ${sessionRow('run-old', '设计评审')}
+        ${sessionRow('done-1', '迁移文档')}
+        ${sessionRow('idle-1', '空闲会话')}`;
+}
+
+function sidebarMarkup({ listArea = false } = {}) {
+  // rc.5 owns one visible scrollbar on the list area and renders the tree
+  // inside it; earlier builds scrolled the browser with the tree as the list.
+  const list = listArea
+    ? `<div id="workspace-list" data-sidebar-list-area="">
+        <div id="workspace-tree" role="tree">
+          ${nativeRows()}
+        </div>
+      </div>`
+    : `<div id="workspace-list" role="tree">
+        ${nativeRows()}
+      </div>`;
   return `<div id="sidebar" style="width:260px">
     <div data-window-drag="true"><button data-sidebar-toggle="true" type="button">整个侧栏开关</button></div>
     <div data-window-drag="true" id="logo">deepseek HARNESS</div>
@@ -28,12 +46,7 @@ function sidebarMarkup() {
         <span id="workspace-label">工作区</span>
         <div><div><button id="workspace-search" aria-label="搜索会话" aria-expanded="false">搜索</button><input type="text" tabindex="-1"></div></div>
       </div>
-      <div id="workspace-list" role="tree">
-        ${sessionRow('run-new', '重构登录模块')}
-        ${sessionRow('run-old', '设计评审')}
-        ${sessionRow('done-1', '迁移文档')}
-        ${sessionRow('idle-1', '空闲会话')}
-      </div>
+      ${list}
     </div></div></div>
     <div id="settings">设置</div>
   </div>`;
@@ -124,14 +137,14 @@ function rowsFixture() {
   ];
 }
 
-function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false } = {}) {
+function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false, listArea = false } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
   const workspaces = makeWorkspaces({ pinned, archived });
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
     #sidebar{font:14px/20px sans-serif;--dsh-sidebar-row-padding:12px;--dsh-sidebar-label-gap:6px}
-  </style></head><body>${sidebarMarkup()}</body></html>`, {
+  </style></head><body>${sidebarMarkup({ listArea })}</body></html>`, {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   });
@@ -201,6 +214,48 @@ test('运行中与未读会话置顶在列表上方，按最近更新排序', ()
     assert.equal(hidden(document), false);
     // Native rows are untouched.
     assert.equal(document.querySelectorAll('[data-row-key^="session:"]').length, 4);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('关注栏不建立自己的滚动区，行数多时随侧栏同一条滑轨滚动', () => {
+  const { dom, document, dispose } = setup({
+    rows: Array.from({ length: 12 }, (_, index) => ({ id: `run-${index}`, title: `运行中的会话 ${index}`, updatedAt: 12 - index })),
+    statuses: Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`run-${index}`, { running: true }])),
+  });
+  try {
+    const { getComputedStyle } = dom.window;
+    const rowsElement = document.querySelector('[data-dk-attention-rows]');
+    const stripElement = strip(document);
+    assert.equal(rows(document).length, 12, '12 行全部进入布局，不因高度上限被裁掉');
+    assert.ok(['', 'none'].includes(getComputedStyle(rowsElement).maxHeight), '关注栏不再设置高度上限');
+    assert.notEqual(getComputedStyle(rowsElement).overflowY, 'auto');
+    assert.notEqual(getComputedStyle(rowsElement).overflowY, 'scroll');
+    assert.notEqual(getComputedStyle(stripElement).overflowY, 'auto');
+    assert.notEqual(getComputedStyle(stripElement).overflowY, 'scroll');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('rc.5 下关注栏插在滚动列表区首位，与列表共用唯一滚动条', async () => {
+  const { dom, document, dispose } = setup({
+    listArea: true,
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    const element = strip(document);
+    const listArea = document.getElementById('workspace-list');
+    const tree = document.getElementById('workspace-tree');
+    assert.equal(element.parentElement, listArea, '关注栏在列表区内部，和列表共用同一条滚动条');
+    assert.equal(listArea.firstElementChild, element, '关注栏排在列表内容之前');
+    assert.equal(tree.previousElementSibling, element);
+    assert.equal(document.getElementById('workspace-browser').children.length, 2,
+      '浏览器仍是标题行 + 列表区两个子节点');
+    // React 重建列表内容或别处挪动后，下一次同步把关注栏放回列表区首位。
+    listArea.append(element);
+    assert.notEqual(listArea.firstElementChild, element);
+    tree.append(document.createElement('div'));
+    await settle(dom.window);
+    assert.equal(listArea.firstElementChild, element);
+    assert.equal(element.parentElement, listArea);
   } finally { dispose(); dom.window.close(); }
 });
 
@@ -326,6 +381,72 @@ test('状态变化即时刷新，确认完成后回到运行中', async () => {
     await settle(dom.window);
     assert.equal(rows(document).length, 0);
     assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('主窗口内完成的会话保留为未读，点击关注栏该行才移除', async () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    assert.deepEqual(headings(document), ['运行中 1']);
+    // 首页正停留在该会话时，宿主不会写 completionUnread；关注栏仍要留住这次结束。
+    attention.set({ 'run-new': { running: false, completionUnread: false } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['未读 1']);
+    assert.deepEqual(groups(document), ['unread']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-id'), 'run-new');
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'unread');
+    rows(document)[0].click();
+    await settle(dom.window);
+    assert.deepEqual(attention.opened, ['run-new']);
+    assert.equal(rows(document).length, 0, '点击该行即确认，不再显示');
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('插件绑定前已结束的会话不补记为未读', () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'done-1': { running: false, completionUnread: false } },
+  });
+  try {
+    assert.equal(rows(document).length, 0, '只有观察到运行中到结束的转变才记未读');
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('本地未读的会话重新运行后回到运行中', async () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    attention.set({ 'run-new': { running: false, completionUnread: false } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['未读 1']);
+    attention.set({ 'run-new': { running: true } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['运行中 1']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'running');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('置顶会话本地记为未读后圆点变绿，点击后恢复置顶色', async () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-old': { running: true } },
+    pinned: ['run-old'],
+  });
+  try {
+    assert.deepEqual(headings(document), ['置顶 1']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'running');
+    attention.set({ 'run-old': { running: false, completionUnread: false } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['置顶 1']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'unread', '置顶行不只跟随宿主未读标记');
+    rows(document)[0].click();
+    await settle(dom.window);
+    assert.deepEqual(attention.opened, ['run-old']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'pinned');
+    assert.deepEqual(headings(document), ['置顶 1'], '置顶行不会离开置顶分组');
   } finally { dispose(); dom.window.close(); }
 });
 
