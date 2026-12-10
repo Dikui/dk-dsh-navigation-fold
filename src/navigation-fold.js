@@ -9,10 +9,12 @@
  *   onBindAttention?: (bind: (services: object) => () => void) => void,
  *   onBindWorkspaces?: (bind: (service: object) => () => void) => void,
  *   onBindContextMenus?: (bind: (service: object) => () => void) => void}} [options] - Supply the session
- *   service (list titles, Fork links), the attention service (`{status, openSession}`), the workspace
- *   registry (pinned ids), and the host context menu service directly, or bind them for the lifetime of
+ *   service (list titles, Fork links), the attention service
+ *   (`{status, openSession, pinSession, unpinSession, archiveSession}`), the workspace registry
+ *   (pinned ids), and the host context menu service directly, or bind them for the lifetime of
  *   their Cordis scope. Without the attention service the strip is simply absent; without pinned ids it
  *   keeps its status groups; without the menu service rows keep opening on click but have no menu.
+ *   Each row action is optional: a missing host method drops only its own icon.
  * @returns {() => void} Restore the original sidebar and remove the enhancement.
  */
 export function installNavigationFold(document, options = {}) {
@@ -105,6 +107,20 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-attention-row][data-dk-attention-state=pending] [data-dk-attention-dot]{background:var(--dsw-alias-state-warn-primary,#d98a00)}
 [data-dk-attention-row][data-dk-attention-state=unread] [data-dk-attention-dot]{background:var(--dsw-alias-state-done-primary,var(--dsw-alias-state-success-primary,#2ea043))}
 [data-dk-attention-title]{flex:1;min-width:0;margin-inline-start:var(--dsh-sidebar-label-gap,6px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Trailing row actions mirror the native session row: menu, archive, pin.
+   They keep their 24px hit area while invisible, so the title never shifts
+   when they appear. Rows are our own nodes, so row hover, an open host menu,
+   and keyboard-modality focus are the visibility signals; touch keeps them. */
+[data-dk-attention-actions]{display:inline-flex;flex:none;align-items:center;margin-inline-start:2px}
+[data-dk-attention-action]{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary,currentColor);cursor:pointer;visibility:hidden;-webkit-app-region:no-drag}
+[data-dk-attention-action] svg{display:block;width:14px;height:14px;pointer-events:none}
+[data-dk-attention-action]:hover{color:var(--dsw-alias-label-primary,currentColor)}
+[data-dk-attention-action]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:-2px}
+[data-dk-attention-action][data-dk-attention-pinned]{color:var(--dsw-alias-label-primary,currentColor)}
+[data-dk-attention-row]:hover [data-dk-attention-action],
+[data-dk-attention-row][data-dk-attention-menu-open] [data-dk-attention-action],
+html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within [data-dk-attention-action]{visibility:visible}
+@media(hover:none){[data-dk-attention-action]{visibility:visible}}
 `;
   document.head.append(style);
 
@@ -502,6 +518,7 @@ export function installNavigationFold(document, options = {}) {
     ownedIds.clear();
     binding = null;
     wasSearching = false;
+    clearMenuMarker();
     strip?.remove();
     strip = undefined;
     stripRows = undefined;
@@ -569,6 +586,60 @@ export function installNavigationFold(document, options = {}) {
     for (const id of [...locallyUnread]) if (!present.has(id)) locallyUnread.delete(id);
     observedRunning = previous;
   }
+  // Row actions mirror the native session row order: host menu, archive, pin.
+  // Inline SVGs keep the icon set dependency-free and inherit currentColor.
+  const menuActionIcon = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>';
+  const archiveActionIcon = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="2.6" rx=".7"/><path d="M3.7 5.6v6.6c0 .7.5 1.2 1.2 1.2h6.2c.7 0 1.2-.5 1.2-1.2V5.6"/><path d="M6.4 8.4h3.2"/></svg>';
+  const pinActionIcon = filled => `<svg viewBox="0 0 16 16" aria-hidden="true" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.2 2.1 13.9 5.8l-1.9.5-2.4 2.4.3 2.3-1.2 1.2-2.3-2.3-2.7 2.7-.7-.7 2.7-2.7-2.3-2.3 1.2-1.2 2.3.3 2.4-2.4.5-1.9z"/></svg>`;
+  function makeAttentionAction(name, label, icon) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('data-dk-attention-action', name);
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.innerHTML = icon;
+    // Pointer and mouse presses must never reach the row activation handlers;
+    // the native branch toggle uses the same guard for host row triggers.
+    button.addEventListener('pointerdown', event => event.stopPropagation());
+    button.addEventListener('mousedown', event => event.stopPropagation());
+    return button;
+  }
+  // The host menu is a floating overlay this adapter cannot observe. Keep the
+  // row actions visible until the next interaction that dismisses or confirms
+  // it: a pointer press anywhere, Escape, Enter/Space, or Tab. Rows are rebuilt
+  // from host data anyway, so a stale marker cannot outlive its row.
+  let menuOpenRow;
+  function clearMenuMarker() {
+    if (!menuOpenRow) return;
+    menuOpenRow.removeAttribute('data-dk-attention-menu-open');
+    menuOpenRow = undefined;
+    document.removeEventListener('pointerdown', clearMenuMarker, true);
+    document.removeEventListener('keydown', clearMenuMarkerKey, true);
+  }
+  function clearMenuMarkerKey(event) {
+    if (event.key === 'Escape' || event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar' || event.key === 'Tab') {
+      clearMenuMarker();
+    }
+  }
+  function markMenuOpen(row) {
+    clearMenuMarker();
+    if (!row?.isConnected) return;
+    menuOpenRow = row;
+    row.setAttribute('data-dk-attention-menu-open', '');
+    document.addEventListener('pointerdown', clearMenuMarker, true);
+    document.addEventListener('keydown', clearMenuMarkerKey, true);
+  }
+  function activateAttentionRow(row) {
+    const id = row?.getAttribute('data-dk-attention-id');
+    if (!id) return;
+    // Clicking the row acknowledges a finish the host kept "seen": it is the
+    // only signal in the main-view case, where the host deliberately does not
+    // set completionUnread. Re-render immediately so the row leaves the strip
+    // even when reopening the current Session is a no-op.
+    locallyUnread.delete(id);
+    attention?.openSession?.(id);
+    schedule();
+  }
   function openSessionMenu(row, point) {
     if (!contextMenus) return;
     try {
@@ -593,6 +664,7 @@ export function installNavigationFold(document, options = {}) {
         });
         contextMenus.open(request);
       }
+      markMenuOpen(row);
     } catch { /* Missing or incompatible menu support must not break the strip. */ }
   }
   function ensureStrip(workspace) {
@@ -602,20 +674,17 @@ export function installNavigationFold(document, options = {}) {
       strip.setAttribute('role', 'group');
       stripRows = document.createElement('div');
       stripRows.setAttribute('data-dk-attention-rows', '');
+      // Rows keep the native treeitem structure, so name their container too.
+      stripRows.setAttribute('role', 'tree');
       strip.append(stripRows);
       // One delegated listener: rows are replaced wholesale when they change.
       stripRows.addEventListener('click', event => {
+        // Buttons own their activation and already stop propagation; the
+        // guard also covers synthetic clicks that skip the pointer handlers.
+        if (event.target.closest?.('[data-dk-attention-action]')) return;
         const row = event.target.closest?.('[data-dk-attention-row]');
         if (!row) return;
-        const id = row.getAttribute('data-dk-attention-id');
-        if (!id) return;
-        // Clicking the row acknowledges a finish the host kept "seen": it is
-        // the only signal in the main-view case, where the host deliberately
-        // does not set completionUnread. Re-render immediately so the row
-        // leaves the strip even when reopening the current Session is a no-op.
-        locallyUnread.delete(id);
-        attention?.openSession?.(id);
-        schedule();
+        activateAttentionRow(row);
       });
       // The row is the target: never a generic document-level menu. Delegate
       // from the strip because rows are rebuilt whenever the snapshot changes.
@@ -625,13 +694,21 @@ export function installNavigationFold(document, options = {}) {
         event.preventDefault();
         openSessionMenu(row, { x: event.clientX, y: event.clientY });
       });
-      // Keyboard parity with native rows: Shift+F10 and the ContextMenu key
-      // open the same menu, anchored inside the focused row.
+      // Native row activation and keyboard parity: Enter opens the session,
+      // while Shift+F10 and the ContextMenu key open the same menu anchored
+      // inside the focused row.
       stripRows.addEventListener('keydown', event => {
-        if (event.key !== 'ContextMenu' && event.key !== 'Apps' &&
-          !(event.shiftKey && event.key === 'F10')) return;
         const row = event.target.closest?.('[data-dk-attention-row]');
         if (!row) return;
+        const action = event.target.closest?.('[data-dk-attention-action]');
+        if (!action && event.key === 'Enter') {
+          event.preventDefault();
+          event.stopPropagation();
+          activateAttentionRow(row);
+          return;
+        }
+        if (event.key !== 'ContextMenu' && event.key !== 'Apps' &&
+          !(event.shiftKey && event.key === 'F10')) return;
         event.preventDefault();
         const rect = row.getBoundingClientRect?.();
         // Prefer the row's bottom edge; fall back to top+height when a host
@@ -684,7 +761,7 @@ export function installNavigationFold(document, options = {}) {
       if (status?.pendingInteraction) state = 'pending';
       else if (status?.running) state = 'running';
       else if (status?.completionUnread || locallyUnread.has(id)) state = 'unread';
-      items.push({ id, title, state, updatedAt: Number(summary.updatedAt) || 0 });
+      items.push({ id, title, state, pinned: true, updatedAt: Number(summary.updatedAt) || 0 });
     }
     return items;
   }
@@ -744,26 +821,38 @@ export function installNavigationFold(document, options = {}) {
       ['unread', zh ? '未读' : 'unread', unread],
     ].filter(([, , items]) => items.length);
     const sectionLabel = (label, count) => zh ? `${label} ${count}` : `${count} ${label}`;
+    // Host actions are independent: each missing method removes only its icon.
+    const canMenu = typeof contextMenus?.open === 'function';
+    const canArchive = typeof attention?.archiveSession === 'function';
+    const canPin = typeof attention?.pinSession === 'function' && typeof attention?.unpinSession === 'function';
     const rows = groups.flatMap(([, , items]) => items);
-    // Language and titles are part of the signature: a rename or a switch to
-    // another language rebuilds the rows, streamed status noise does not.
-    const signature = `${zh}\u0000${rows.map(row => `${row.state}:${row.id}:${row.title}`).join('\u0000')}`;
+    // Language, titles, pin state, and available services are part of the
+    // signature: a rename, language switch, pin toggle, or late service bind
+    // rebuilds the rows, streamed status noise does not.
+    const capabilities = `${canMenu ? 'm' : ''}${canArchive ? 'a' : ''}${canPin ? 'p' : ''}`;
+    const signature = `${zh}\u0000${capabilities}\u0000${rows.map(row =>
+      `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}`).join('\u0000')}`;
     if (signature !== stripSignature) {
       stripSignature = signature;
       const fragment = document.createDocumentFragment();
       for (const [name, label, items] of groups) {
         const group = document.createElement('div');
         group.setAttribute('data-dk-attention-group', name);
+        group.setAttribute('role', 'group');
         const count = document.createElement('div');
         count.setAttribute('data-dk-attention-heading', '');
         count.textContent = sectionLabel(label, items.length);
         group.append(count);
         for (const item of items) {
-          const row = document.createElement('button');
-          row.type = 'button';
+          // Same outer structure as a native session row: a focusable
+          // treeitem that opens on click. Buttons live beside the title
+          // instead of inside a row-level <button>.
+          const row = document.createElement('div');
           row.setAttribute('data-dk-attention-row', '');
           row.setAttribute('data-dk-attention-state', item.state);
           row.setAttribute('data-dk-attention-id', item.id);
+          row.setAttribute('role', 'treeitem');
+          row.tabIndex = 0;
           row.title = item.title;
           const slot = document.createElement('span');
           slot.setAttribute('data-dk-attention-slot', '');
@@ -775,6 +864,48 @@ export function installNavigationFold(document, options = {}) {
           title.setAttribute('data-dk-attention-title', '');
           title.textContent = item.title;
           row.append(slot, title);
+          const actions = document.createElement('span');
+          actions.setAttribute('data-dk-attention-actions', '');
+          if (canMenu) {
+            const menu = makeAttentionAction('menu', zh ? '更多操作' : 'More actions', menuActionIcon);
+            menu.addEventListener('click', event => {
+              event.preventDefault();
+              event.stopPropagation();
+              const rect = menu.getBoundingClientRect?.();
+              const bottom = Number(rect?.bottom) || (Number(rect?.top) || 0) + (Number(rect?.height) || 0);
+              openSessionMenu(row, { x: Number(rect?.left) || 0, y: bottom });
+            });
+            actions.append(menu);
+          }
+          if (canArchive) {
+            const archive = makeAttentionAction('archive', zh ? '归档' : 'Archive', archiveActionIcon);
+            archive.addEventListener('click', event => {
+              event.preventDefault();
+              event.stopPropagation();
+              // Host rejection keeps the row; the registry snapshot decides
+              // when an archived Session leaves the strip.
+              try { attention?.archiveSession?.(item.id); } catch { /* Host rejected the action. */ }
+            });
+            actions.append(archive);
+          }
+          if (canPin) {
+            const pinned = item.pinned === true;
+            const pin = makeAttentionAction('pin',
+              pinned ? (zh ? '取消置顶' : 'Unpin session') : (zh ? '置顶' : 'Pin session'),
+              pinActionIcon(pinned));
+            if (pinned) pin.setAttribute('data-dk-attention-pinned', '');
+            pin.setAttribute('aria-pressed', String(pinned));
+            pin.addEventListener('click', event => {
+              event.preventDefault();
+              event.stopPropagation();
+              try {
+                if (pinned) attention?.unpinSession?.(item.id);
+                else attention?.pinSession?.(item.id);
+              } catch { /* Host rejected the action. */ }
+            });
+            actions.append(pin);
+          }
+          if (actions.childElementCount) row.append(actions);
           group.append(row);
         }
         fragment.append(group);
@@ -926,8 +1057,11 @@ export function installNavigationFold(document, options = {}) {
       if (unbindContextMenus !== release) return;
       unbindContextMenus = undefined;
       contextMenus = undefined;
+      // Rebuild rows so the ⋯ icon appears or disappears with the service.
+      schedule();
     };
     unbindContextMenus = release;
+    schedule();
     return release;
   }
   if (options.contextMenus) bindContextMenus(options.contextMenus);
