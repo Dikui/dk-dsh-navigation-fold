@@ -1328,8 +1328,69 @@ test('搬进关注栏的行不继承 Fork 缩进，停用后恢复宿主原始�
     assert.equal(child.getAttribute('aria-level'), null, '父行搬走后子行回到根级');
     dispose();
     assert.deepEqual([...section.children], [heading, child, parent, overflow],
-      '停用先把搬走的行放回，再按宿主原始 Fork 顺序归位');
+      '停用先按宿主原始 Fork 顺序归位，再把搬走的行放回');
   } finally { dispose(); dom.window.close(); }
+});
+
+test('停用后搬走运行中的行不打断仍在 Fork 树中的剩余行顺序', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('a', 'A') + sessionRow('b', 'B') + sessionRow('c', 'C') },
+  ]);
+  const { dom, document, dispose } = setup({
+    rows: [
+      { id: 'a', title: 'A', updatedAt: 3 },
+      { id: 'b', title: 'B', updatedAt: 2 },
+      { id: 'c', title: 'C', updatedAt: 1, parentId: 'a' },
+    ],
+    statuses: { b: { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const heading = section.querySelector('[data-row-key="workspace:ws1"]');
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const a = document.querySelector('[data-row-key="session:a"]');
+    const b = document.querySelector('[data-row-key="session:b"]');
+    const c = document.querySelector('[data-row-key="session:c"]');
+    assert.equal(strip(document).contains(b), true, '运行中的 b 搬入关注栏');
+    assert.ok(a.querySelector('[data-dk-branch-toggle]'), 'a→c 的 Fork 树仍留在原生分组');
+    assert.equal(c.getAttribute('aria-level'), '2');
+    dispose();
+    assert.deepEqual([...section.children], [heading, a, b, c, overflow],
+      '停用后恢复宿主原顺序 [a,b,c]');
+    assert.equal(a.querySelector('[data-dk-branch-toggle]'), null);
+    assert.equal(c.getAttribute('aria-level'), null);
+  } finally { dom.window.close(); }
+});
+
+test('运行中的行恢复原生分组后，停用仍按宿主原顺序归位', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('a', 'A') + sessionRow('b', 'B') + sessionRow('c', 'C') },
+  ]);
+  const { dom, document, attention, dispose } = setup({
+    rows: [
+      { id: 'a', title: 'A', updatedAt: 3 },
+      { id: 'b', title: 'B', updatedAt: 2 },
+      { id: 'c', title: 'C', updatedAt: 1, parentId: 'a' },
+    ],
+    statuses: { b: { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const heading = section.querySelector('[data-row-key="workspace:ws1"]');
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const a = document.querySelector('[data-row-key="session:a"]');
+    const b = document.querySelector('[data-row-key="session:b"]');
+    const c = document.querySelector('[data-row-key="session:c"]');
+    assert.equal(strip(document).contains(b), true);
+    attention.set({});
+    await settle(dom.window);
+    assert.equal(section.contains(b), true, 'b 回到原生分组');
+    dispose();
+    assert.deepEqual([...section.children], [heading, a, b, c, overflow],
+      '恢复关注栏后停用仍按宿主原顺序归位');
+  } finally { dom.window.close(); }
 });
 
 test('会话键存在但行结构变化时回退到自绘行', () => {
