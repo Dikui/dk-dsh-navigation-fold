@@ -9,8 +9,10 @@ import { installNavigationFold } from '../src/navigation-fold.js';
 // Contract: manually pinned sessions, sessions that are running, sessions
 // waiting for the user, and sessions finished while the user was elsewhere
 // appear above the workspace list. A click opens that session through the
-// workspace service; the strip leaves the layout without a trace when nothing
-// needs attention and when the plugin is disposed.
+// workspace service; a right-click or keyboard context-menu gesture opens the
+// host's registered session menu through the optional contextMenus service.
+// The strip leaves the layout without a trace when nothing needs attention and
+// when the plugin is disposed.
 
 function sessionRow(id, title) {
   return `<div data-row-key="session:${id}" role="treeitem" tabindex="0">
@@ -127,6 +129,22 @@ function makeAttention() {
   };
 }
 
+// Two exported shapes are covered: the session target plus an anchor, and a
+// single request object. Both must receive the same discriminated target.
+function makeContextMenus({ request = false } = {}) {
+  const opened = [];
+  if (request) {
+    return {
+      opened,
+      open(options) { opened.push(options); },
+    };
+  }
+  return {
+    opened,
+    open(target, position) { opened.push({ target, position }); },
+  };
+}
+
 // Set via a factory so each test owns its rows and statuses.
 function rowsFixture() {
   return [
@@ -137,7 +155,8 @@ function rowsFixture() {
   ];
 }
 
-function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false, listArea = false } = {}) {
+function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false, listArea = false,
+  contextMenus } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
@@ -151,14 +170,16 @@ function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = []
   const { document } = dom.window;
   let bind;
   let bindWorkspaces;
+  let bindContextMenus;
   const dispose = installNavigationFold(document, delayed
     ? {
       sessions,
       onBindAttention(next) { bind = next; },
       onBindWorkspaces(next) { bindWorkspaces = next; },
+      onBindContextMenus(next) { bindContextMenus = next; },
     }
-    : { sessions, attention, workspaces });
-  return { dom, document, sessions, attention, workspaces, dispose, bind, bindWorkspaces };
+    : { sessions, attention, workspaces, contextMenus });
+  return { dom, document, sessions, attention, workspaces, contextMenus, dispose, bind, bindWorkspaces, bindContextMenus };
 }
 
 function strip(document) {
@@ -324,6 +345,25 @@ test('onBindWorkspaces 晚绑定后出现置顶分组，解绑后恢复状态分
   } finally { dispose(); dom.window.close(); }
 });
 
+test('onBindContextMenus 晚绑定后菜单可用，解绑后回到无菜单', async () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, attention, dispose, bind, bindContextMenus } = setup({ delayed: true });
+  try {
+    attention.set({ 'run-new': { running: true } });
+    bind({ status: attention.status, openSession: id => attention.openSession(id) });
+    await settle(dom.window);
+    const row = () => rows(document)[0];
+    row().dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.equal(contextMenus.opened.length, 0, '服务未绑定时不打开菜单');
+    const release = bindContextMenus(contextMenus);
+    row().dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.equal(contextMenus.opened.length, 1);
+    release();
+    row().dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.equal(contextMenus.opened.length, 1, '解绑后不再调用宿主菜单');
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('没有需要关注的会话时整栏不占位', () => {
   const { dom, document, dispose } = setup({
     statuses: { 'idle-1': { running: false, completionUnread: false } },
@@ -344,6 +384,142 @@ test('点击行通过工作区服务打开会话，点标题文字同样生效',
     rows(document)[0].click();
     rows(document)[1].querySelector('[data-dk-attention-title]').click();
     assert.deepEqual(attention.opened, ['run-new', 'done-1']);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('右键置顶行以会话目标与指针坐标打开宿主菜单', () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, dispose } = setup({
+    statuses: {},
+    pinned: ['idle-1'],
+    contextMenus,
+  });
+  try {
+    const row = rows(document)[0];
+    const event = new dom.window.MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: 12, clientY: 34,
+    });
+    row.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true, '右键由关注栏接管，不再弹出浏览器默认菜单');
+    assert.deepEqual(contextMenus.opened, [{
+      target: { kind: 'session', value: { sessionId: 'idle-1', displayTitle: '空闲会话' } },
+      position: { x: 12, y: 34 },
+    }]);
+    // Click keeps its existing meaning: open the session, never open a menu.
+    row.click();
+    assert.deepEqual(contextMenus.opened.length, 1);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('状态行右键同样打开会话目标，宿主动作后分组与标题即时更新', async () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, sessions, workspaces, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    contextMenus,
+  });
+  try {
+    const row = rows(document)[0];
+    row.dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: 5, clientY: 6,
+    }));
+    assert.deepEqual(contextMenus.opened[0].target,
+      { kind: 'session', value: { sessionId: 'run-new', displayTitle: '重构登录模块' } });
+    // The host executes the chosen item; its registry snapshot drives the
+    // strip, so pin/unpin must move the row without local state.
+    workspaces.set({ pinnedSessionIds: ['run-new'] });
+    await settle(dom.window);
+    assert.deepEqual(groups(document), ['pinned']);
+    workspaces.set({ pinnedSessionIds: [] });
+    await settle(dom.window);
+    assert.deepEqual(groups(document), ['running']);
+    // Rename arrives through the session projection and replaces the title.
+    sessions.update(rowsFixture().map(item => item.id === 'run-new'
+      ? { ...item, title: '重命名后的会话' }
+      : item));
+    await settle(dom.window);
+    assert.equal(rows(document)[0].querySelector('[data-dk-attention-title]').textContent, '重命名后的会话');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('Shift+F10 与 ContextMenu 键在行内打开同一菜单', () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    contextMenus,
+  });
+  try {
+    const row = rows(document)[0];
+    row.getBoundingClientRect = () => ({
+      left: 14, top: 20, right: 200, bottom: 52, width: 186, height: 32,
+    });
+    const shiftF10 = new dom.window.KeyboardEvent('keydown', {
+      key: 'F10', shiftKey: true, bubbles: true, cancelable: true,
+    });
+    row.dispatchEvent(shiftF10);
+    assert.equal(shiftF10.defaultPrevented, true);
+    const contextKey = new dom.window.KeyboardEvent('keydown', {
+      key: 'ContextMenu', bubbles: true, cancelable: true,
+    });
+    row.dispatchEvent(contextKey);
+    assert.equal(contextKey.defaultPrevented, true);
+    assert.deepEqual(contextMenus.opened.map(call => call.target),
+      Array.from({ length: 2 }, () => ({
+        kind: 'session', value: { sessionId: 'run-new', displayTitle: '重构登录模块' },
+      })));
+    assert.deepEqual(contextMenus.opened.map(call => call.position),
+      [{ x: 14, y: 52 }, { x: 14, y: 52 }], '菜单锚定在行内');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('请求对象式菜单服务收到同一会话目标', () => {
+  const contextMenus = makeContextMenus({ request: true });
+  const { dom, document, dispose } = setup({
+    statuses: {},
+    pinned: ['idle-1'],
+    contextMenus,
+  });
+  try {
+    rows(document)[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: 7, clientY: 8,
+    }));
+    assert.deepEqual(contextMenus.opened, [{
+      target: { kind: 'session', value: { sessionId: 'idle-1', displayTitle: '空闲会话' } },
+      x: 7,
+      y: 8,
+    }]);
+    assert.deepEqual(contextMenus.opened[0].position, { x: 7, y: 8 },
+      '请求对象也带具名锚点，兼容按 position 读取的宿主版本');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('菜单服务缺失时右键不报错，点击仍打开会话', () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    const row = rows(document)[0];
+    const event = new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    assert.doesNotThrow(() => row.dispatchEvent(event));
+    assert.equal(attention.opened.length, 0);
+    row.click();
+    assert.deepEqual(attention.opened, ['run-new'], '没有菜单服务时行仍是纯展示入口');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('归档的状态会话从关注栏消失，置顶与状态分组都覆盖', async () => {
+  const { dom, document, workspaces, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+    pinned: ['idle-1'],
+    archived: ['run-new'],
+  });
+  try {
+    assert.deepEqual(groups(document), ['pinned', 'unread']);
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')),
+      ['idle-1', 'done-1'], '状态分组的归档会话不显示');
+    workspaces.set({ archivedSessionIds: ['idle-1', 'done-1', 'run-new'] });
+    await settle(dom.window);
+    assert.equal(rows(document).length, 0);
+    assert.equal(hidden(document), true);
   } finally { dispose(); dom.window.close(); }
 });
 
@@ -537,6 +713,7 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   const attention = makeAttention();
   attention.set({ 'run-new': { running: true }, 'done-1': { completionUnread: true } });
   const workspaces = makeWorkspaces({ pinned: ['idle-1'] });
+  const contextMenus = makeContextMenus();
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${sidebarMarkup()}</body></html>`, {
     url: 'http://localhost/', pretendToBeVisual: true,
   });
@@ -554,6 +731,7 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     workspaces,
     uiSession: { sessionStatus: attention.status },
     uiWorkspace: { openSession: id => attention.openSession(id) },
+    contextMenus,
   };
   try {
     client.apply({
@@ -567,6 +745,12 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     await settle(dom.window);
     assert.ok(strip(document));
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
+    rows(document)[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: 3, clientY: 4,
+    }));
+    assert.deepEqual(contextMenus.opened[0].target,
+      { kind: 'session', value: { sessionId: 'idle-1', displayTitle: '空闲会话' } },
+      '构建产物把宿主菜单服务接到关注栏行');
     rows(document)[0].click();
     assert.deepEqual(attention.opened, ['idle-1']);
     for (const stop of disposers.splice(0).reverse()) stop();
