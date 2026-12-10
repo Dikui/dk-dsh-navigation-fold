@@ -4,13 +4,15 @@
  * no longer push the other group's heading around. This is a structural adapter
  * for the shipped sidebar DOM, not an official sidebar extension contract.
  * @param {Document} document
- * @param {{sessions?: object, attention?: object, workspaces?: object,
+ * @param {{sessions?: object, attention?: object, workspaces?: object, contextMenus?: object,
  *   onBindSessions?: (bind: (service: object) => () => void) => void,
  *   onBindAttention?: (bind: (services: object) => () => void) => void,
- *   onBindWorkspaces?: (bind: (service: object) => () => void) => void}} [options] - Supply the session
- *   service (list titles, Fork links), the attention service (`{status, openSession}`), and the workspace
- *   registry (pinned ids) directly, or bind them for the lifetime of their Cordis scope. Without the
- *   attention service the strip is simply absent; without pinned ids it keeps its status groups.
+ *   onBindWorkspaces?: (bind: (service: object) => () => void) => void,
+ *   onBindContextMenus?: (bind: (service: object) => () => void) => void}} [options] - Supply the session
+ *   service (list titles, Fork links), the attention service (`{status, openSession}`), the workspace
+ *   registry (pinned ids), and the host context menu service directly, or bind them for the lifetime of
+ *   their Cordis scope. Without the attention service the strip is simply absent; without pinned ids it
+ *   keeps its status groups; without the menu service rows keep opening on click but have no menu.
  * @returns {() => void} Restore the original sidebar and remove the enhancement.
  */
 export function installNavigationFold(document, options = {}) {
@@ -26,6 +28,11 @@ export function installNavigationFold(document, options = {}) {
   // workspace service the strip keeps working from the status feed alone.
   let workspaceService;
   let unbindWorkspaces;
+  // Rows are our own nodes, so they never receive the native row trigger
+  // props. Open the host menu explicitly and let its registered session
+  // contributions decide every item; missing service keeps click-only rows.
+  let contextMenus;
+  let unbindContextMenus;
   // The host may re-apply a client plugin without disposing the previous run
   // (reload, re-enable, hot update), and every run would stack its own switch
   // above the same sidebar. Take over from that run instead of doubling up.
@@ -562,6 +569,32 @@ export function installNavigationFold(document, options = {}) {
     for (const id of [...locallyUnread]) if (!present.has(id)) locallyUnread.delete(id);
     observedRunning = previous;
   }
+  function openSessionMenu(row, point) {
+    if (!contextMenus) return;
+    try {
+      if (typeof contextMenus.open !== 'function') return;
+      const sessionId = row.getAttribute('data-dk-attention-id');
+      if (!sessionId) return;
+      const displayTitle = row.querySelector('[data-dk-attention-title]')?.textContent ?? row.title ?? '';
+      const target = { kind: 'session', value: { sessionId, displayTitle } };
+      const x = Number(point?.x) || 0;
+      const y = Number(point?.y) || 0;
+      // The host service opens the contributions registered for this target.
+      // Follow the exported arity: rc.5-style builds take the target plus an
+      // anchor, while a request-object build takes both in one argument.
+      if (contextMenus.open.length >= 2) contextMenus.open(target, { x, y });
+      else {
+        const request = { target, x, y };
+        // Keep the documented coordinate fields primary while also exposing
+        // the named point some host builds read, without widening the shape
+        // that a request-object consumer compares or serializes.
+        Object.defineProperty(request, 'position', {
+          value: { x, y }, enumerable: false, configurable: true, writable: true,
+        });
+        contextMenus.open(request);
+      }
+    } catch { /* Missing or incompatible menu support must not break the strip. */ }
+  }
   function ensureStrip(workspace) {
     if (!strip) {
       strip = document.createElement('div');
@@ -583,6 +616,28 @@ export function installNavigationFold(document, options = {}) {
         locallyUnread.delete(id);
         attention?.openSession?.(id);
         schedule();
+      });
+      // The row is the target: never a generic document-level menu. Delegate
+      // from the strip because rows are rebuilt whenever the snapshot changes.
+      stripRows.addEventListener('contextmenu', event => {
+        const row = event.target.closest?.('[data-dk-attention-row]');
+        if (!row) return;
+        event.preventDefault();
+        openSessionMenu(row, { x: event.clientX, y: event.clientY });
+      });
+      // Keyboard parity with native rows: Shift+F10 and the ContextMenu key
+      // open the same menu, anchored inside the focused row.
+      stripRows.addEventListener('keydown', event => {
+        if (event.key !== 'ContextMenu' && event.key !== 'Apps' &&
+          !(event.shiftKey && event.key === 'F10')) return;
+        const row = event.target.closest?.('[data-dk-attention-row]');
+        if (!row) return;
+        event.preventDefault();
+        const rect = row.getBoundingClientRect?.();
+        // Prefer the row's bottom edge; fall back to top+height when a host
+        // build exposes only the individual box metrics.
+        const bottom = Number(rect?.bottom) || (Number(rect?.top) || 0) + (Number(rect?.height) || 0);
+        openSessionMenu(row, { x: Number(rect?.left) || 0, y: bottom });
       });
     }
     // React can re-create the header/list pair; keep the strip anchored above
@@ -636,12 +691,19 @@ export function installNavigationFold(document, options = {}) {
   function attentionItems(statuses, excluded) {
     const snapshot = sessions?.list?.getSnapshot?.();
     const byId = snapshot?.byId ?? {};
+    // Archive is a host action on the same registry that owns pins. A session
+    // archived from the menu must leave every group, not just the pinned one.
+    let archived = new Set();
+    try {
+      const registry = workspaceService?.list?.getSnapshot?.();
+      if (Array.isArray(registry?.archivedSessionIds)) archived = new Set(registry.archivedSessionIds);
+    } catch { /* Without the registry there is no archive state to apply. */ }
     const waiting = [];
     const running = [];
     const unread = [];
     const seen = new Set();
     statuses?.forEach?.((status, id) => {
-      if (!status || typeof id !== 'string' || seen.has(id) || excluded?.has(id)) return;
+      if (!status || typeof id !== 'string' || seen.has(id) || excluded?.has(id) || archived.has(id)) return;
       seen.add(id);
       const summary = byId[id];
       // Subagent sessions run while their parent is open, and the sidebar has
@@ -856,6 +918,19 @@ export function installNavigationFold(document, options = {}) {
     return release;
   }
   if (options.workspaces) bindWorkspaces(options.workspaces);
+  function bindContextMenus(service) {
+    if (disposed) return () => {};
+    unbindContextMenus?.();
+    contextMenus = service && typeof service === 'object' ? service : undefined;
+    const release = () => {
+      if (unbindContextMenus !== release) return;
+      unbindContextMenus = undefined;
+      contextMenus = undefined;
+    };
+    unbindContextMenus = release;
+    return release;
+  }
+  if (options.contextMenus) bindContextMenus(options.contextMenus);
   function bindAttention(services) {
     if (disposed) return () => {};
     unbindAttention?.();
@@ -888,6 +963,7 @@ export function installNavigationFold(document, options = {}) {
   options.onBindSessions?.(bindSessions);
   options.onBindAttention?.(bindAttention);
   options.onBindWorkspaces?.(bindWorkspaces);
+  options.onBindContextMenus?.(bindContextMenus);
   window.addEventListener('storage', storageChanged);
   sync();
   observer.observe(document.body, {
@@ -910,6 +986,7 @@ export function installNavigationFold(document, options = {}) {
     unbind?.();
     unbindAttention?.();
     unbindWorkspaces?.();
+    unbindContextMenus?.();
     detach();
     style.remove();
     if (document[instanceKey] === dispose) delete document[instanceKey];
