@@ -1075,7 +1075,11 @@ test('停用后原生行按原顺序归位，关注栏标题全部移除', () =>
     { id: 'ws2', rows: sessionRow('done-1', '迁移文档') },
   ]);
   const { dom, document, dispose } = setup({
-    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+    statuses: {
+      'run-new': { running: true },
+      'run-old': { running: true },
+      'done-1': { completionUnread: true },
+    },
     markup,
   });
   try {

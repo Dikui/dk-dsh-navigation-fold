@@ -938,7 +938,9 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within [data-
     }
     for (let i = index + 1; i < order.length; i++) {
       const candidate = order[i];
-      if (candidate?.parentNode === parent) { anchor = candidate; break; }
+      // Text nodes in the recorded childNodes snapshot are not row anchors;
+      // using one would place the row before/after the wrong sibling.
+      if (candidate?.nodeType === 1 && candidate.parentNode === parent) { anchor = candidate; break; }
     }
     parent.insertBefore(unit, anchor);
   }
