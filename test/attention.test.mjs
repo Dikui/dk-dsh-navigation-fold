@@ -111,6 +111,9 @@ function makeWorkspaces({ pinned = [], archived = [] } = {}) {
 function makeAttention() {
   const listeners = new Set();
   const opened = [];
+  const pinned = [];
+  const unpinned = [];
+  const archived = [];
   let state = new Map();
   return {
     status: {
@@ -121,7 +124,13 @@ function makeAttention() {
       },
     },
     opened,
+    pinned,
+    unpinned,
+    archived,
     openSession(id) { opened.push(id); },
+    pinSession(id) { pinned.push(id); },
+    unpinSession(id) { unpinned.push(id); },
+    archiveSession(id) { archived.push(id); },
     set(entries) {
       state = new Map(Object.entries(entries));
       for (const listener of listeners) listener();
@@ -187,6 +196,10 @@ function strip(document) {
 }
 function rows(document) {
   return [...document.querySelectorAll('[data-dk-attention-row]')];
+}
+function rowActions(row) {
+  return [...row.querySelectorAll('[data-dk-attention-action]')]
+    .map(button => button.getAttribute('data-dk-attention-action'));
 }
 function headings(document) {
   return [...document.querySelectorAll('[data-dk-attention-heading]')].map(element => element.textContent);
@@ -471,6 +484,139 @@ test('Shift+F10 与 ContextMenu 键在行内打开同一菜单', () => {
   } finally { dispose(); dom.window.close(); }
 });
 
+test('关注栏行沿用原生行结构，行尾图标顺序为 ⋯、归档、置顶', () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    contextMenus,
+  });
+  try {
+    const row = rows(document)[0];
+    assert.equal(row.tagName, 'DIV', '行根不再是 button，按钮不再嵌套');
+    assert.equal(row.getAttribute('role'), 'treeitem');
+    assert.equal(row.tabIndex, 0, '行本身是会话入口，可键盘聚焦');
+    assert.equal(row.getAttribute('data-dk-attention-id'), 'run-new');
+    assert.equal(row.getAttribute('data-dk-attention-state'), 'running');
+    assert.equal(row.querySelector('[data-dk-attention-slot] [data-dk-attention-dot]')?.getAttribute('aria-hidden'), 'true',
+      '行内保留状态点');
+    assert.equal(row.querySelector('[data-dk-attention-title]').textContent, '重构登录模块');
+    assert.deepEqual(rowActions(row), ['menu', 'archive', 'pin'], '顺序与原生会话行一致');
+    const [menu, archive, pin] = row.querySelectorAll('[data-dk-attention-action]');
+    for (const button of [menu, archive, pin]) {
+      assert.ok(button.querySelector('svg'), '内联 SVG 图标，不引入图标包');
+    }
+    assert.equal(menu.getAttribute('aria-label'), '更多操作');
+    assert.equal(archive.getAttribute('aria-label'), '归档');
+    assert.equal(pin.getAttribute('aria-label'), '置顶');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('图钉按置顶态显示实心或空心，点击切换且不打开会话', () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-old': { running: true } },
+    pinned: ['idle-1'],
+  });
+  try {
+    const pinnedRow = rows(document).find(row => row.getAttribute('data-dk-attention-id') === 'idle-1');
+    const pinnedPin = pinnedRow.querySelector('[data-dk-attention-action=pin]');
+    assert.equal(pinnedPin.hasAttribute('data-dk-attention-pinned'), true);
+    assert.equal(pinnedPin.getAttribute('aria-pressed'), 'true');
+    assert.equal(pinnedPin.getAttribute('aria-label'), '取消置顶');
+    assert.equal(pinnedPin.querySelector('svg').getAttribute('fill'), 'currentColor', '已置顶为实心');
+    pinnedPin.click();
+    assert.deepEqual(attention.unpinned, ['idle-1']);
+    assert.deepEqual(attention.pinned, []);
+    assert.deepEqual(attention.opened, [], '点图钉不触发打开会话');
+
+    const statusRow = rows(document).find(row => row.getAttribute('data-dk-attention-id') === 'run-old');
+    const statusPin = statusRow.querySelector('[data-dk-attention-action=pin]');
+    assert.equal(statusPin.hasAttribute('data-dk-attention-pinned'), false);
+    assert.equal(statusPin.getAttribute('aria-pressed'), 'false');
+    assert.equal(statusPin.getAttribute('aria-label'), '置顶');
+    assert.equal(statusPin.querySelector('svg').getAttribute('fill'), 'none', '未置顶为空心');
+    statusPin.click();
+    assert.deepEqual(attention.pinned, ['run-old']);
+    assert.deepEqual(attention.opened, []);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('归档按钮调用 uiWorkspace.archiveSession，宿主归档后行消失', async () => {
+  const { dom, document, attention, workspaces, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    rows(document)[0].querySelector('[data-dk-attention-action=archive]').click();
+    assert.deepEqual(attention.archived, ['run-new']);
+    assert.deepEqual(attention.opened, [], '点归档不触发打开会话');
+    assert.equal(rows(document).length, 1, '宿主确认前不擅自移除行');
+    workspaces.set({ archivedSessionIds: ['run-new'] });
+    await settle(dom.window);
+    assert.equal(rows(document).length, 0, '归档后该行从关注栏消失');
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('⋯ 以按钮下沿为锚点打开宿主菜单，并在菜单打开期间保持图标可见', () => {
+  const contextMenus = makeContextMenus();
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    contextMenus,
+  });
+  try {
+    const row = rows(document)[0];
+    const menu = row.querySelector('[data-dk-attention-action=menu]');
+    menu.getBoundingClientRect = () => ({ left: 120, top: 8, right: 144, bottom: 32, width: 24, height: 24 });
+    menu.click();
+    assert.deepEqual(attention.opened, [], '点⋯不触发打开会话');
+    assert.deepEqual(contextMenus.opened, [{
+      target: { kind: 'session', value: { sessionId: 'run-new', displayTitle: '重构登录模块' } },
+      position: { x: 120, y: 32 },
+    }]);
+    assert.equal(row.hasAttribute('data-dk-attention-menu-open'), true);
+    // The right button opens the same host menu for the same row.
+    row.dispatchEvent(new dom.window.MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: 4, clientY: 6,
+    }));
+    assert.equal(contextMenus.opened.length, 2);
+    assert.deepEqual(contextMenus.opened[1].target, contextMenus.opened[0].target);
+    // A pointer press confirms or dismisses the floating menu, after which
+    // visibility follows hover/focus again.
+    document.body.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true }));
+    assert.equal(row.hasAttribute('data-dk-attention-menu-open'), false);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('缺少宿主服务时只少对应图标，行仍可打开会话', async () => {
+  // No context menu service: only archive and pin remain.
+  const first = setup({ statuses: { 'run-new': { running: true } } });
+  try {
+    const row = rows(first.document)[0];
+    assert.deepEqual(rowActions(row), ['archive', 'pin']);
+    row.click();
+    assert.deepEqual(first.attention.opened, ['run-new']);
+  } finally { first.dispose(); first.dom.window.close(); }
+
+  // Attention service without pin/archive methods: only ⋯ remains.
+  const contextMenus = makeContextMenus();
+  const second = setup({ delayed: true });
+  try {
+    second.attention.set({ 'run-new': { running: true } });
+    second.bind({ status: second.attention.status, openSession: id => second.attention.openSession(id) });
+    second.bindContextMenus(contextMenus);
+    await settle(second.dom.window);
+    assert.deepEqual(rowActions(rows(second.document)[0]), ['menu']);
+  } finally { second.dispose(); second.dom.window.close(); }
+
+  // One host action available: only that icon is added.
+  const third = setup({ delayed: true });
+  try {
+    third.attention.set({ 'run-new': { running: true } });
+    third.bind({ status: third.attention.status, pinSession() {}, unpinSession() {} });
+    await settle(third.dom.window);
+    assert.deepEqual(rowActions(rows(third.document)[0]), ['pin']);
+  } finally { third.dispose(); third.dom.window.close(); }
+});
+
 test('请求对象式菜单服务收到同一会话目标', () => {
   const contextMenus = makeContextMenus({ request: true });
   const { dom, document, dispose } = setup({
@@ -730,7 +876,12 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     sessions,
     workspaces,
     uiSession: { sessionStatus: attention.status },
-    uiWorkspace: { openSession: id => attention.openSession(id) },
+    uiWorkspace: {
+      openSession: id => attention.openSession(id),
+      pinSession: id => attention.pinSession(id),
+      unpinSession: id => attention.unpinSession(id),
+      archiveSession: id => attention.archiveSession(id),
+    },
     contextMenus,
   };
   try {
@@ -745,6 +896,10 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     await settle(dom.window);
     assert.ok(strip(document));
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
+    assert.deepEqual(rowActions(rows(document)[0]), ['menu', 'archive', 'pin'],
+      '构建产物把三个行尾操作接到注入的宿主服务');
+    rows(document)[0].querySelector('[data-dk-attention-action=pin]').click();
+    assert.deepEqual(attention.unpinned, ['idle-1'], '构建产物调用 uiWorkspace.unpinSession');
     rows(document)[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
       bubbles: true, cancelable: true, clientX: 3, clientY: 4,
     }));
