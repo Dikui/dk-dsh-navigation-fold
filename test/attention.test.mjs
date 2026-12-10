@@ -164,15 +164,42 @@ function rowsFixture() {
   ];
 }
 
+// rc.5 renders session rows inside workspace group sections. The native
+// attention path moves those official rows; the flat fixtures above remain
+// useful for exercising the self-drawn fallback.
+function groupedSidebarMarkup(sections, { flat = false } = {}) {
+  const groups = sections.map(section => {
+    const body = `<div data-row-key="workspace:${section.id}" role="treeitem">${section.id}</div>
+        ${section.rows}
+        <button data-row-key="overflow:${section.id}">更多</button>`;
+    return flat ? body : `<div class="group-section">${body}</div>`;
+  }).join('');
+  return `<div id="sidebar" style="width:260px">
+    <div data-window-drag="true"><button data-sidebar-toggle="true" type="button">整个侧栏开关</button></div>
+    <div data-window-drag="true" id="logo">deepseek HARNESS</div>
+    <nav aria-label="功能入口"><button type="button">插件</button></nav>
+    <div id="workspaces"><div data-slot="sidebar.workspaces" style="display:contents"><div id="workspace-browser">
+      <div id="workspace-header">
+        <span id="workspace-label">工作区</span>
+        <div><div><button id="workspace-search" aria-label="搜索会话" aria-expanded="false">搜索</button><input type="text" tabindex="-1"></div></div>
+      </div>
+      <div id="workspace-list" data-sidebar-list-area="">
+        <div id="workspace-tree" role="tree">${groups}</div>
+      </div>
+    </div></div></div>
+    <div id="settings">设置</div>
+  </div>`;
+}
+
 function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false, listArea = false,
-  contextMenus } = {}) {
+  contextMenus, markup } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
   const workspaces = makeWorkspaces({ pinned, archived });
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
     #sidebar{font:14px/20px sans-serif;--dsh-sidebar-row-padding:12px;--dsh-sidebar-label-gap:6px}
-  </style></head><body>${sidebarMarkup({ listArea })}</body></html>`, {
+  </style></head><body>${markup ?? sidebarMarkup({ listArea })}</body></html>`, {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   });
@@ -912,5 +939,371 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     assert.equal(strip(document), null);
     assert.equal(document.querySelector('[data-dk-panel-hidden]'), null);
     assert.notEqual(dom.window.getComputedStyle(document.getElementById('workspace-list')).display, 'none');
+  } finally { for (const stop of disposers) stop(); dom.window.close(); }
+});
+
+// Native rows: the strip only draws group headings, then moves the official
+// session row units under them. The official node keeps its own visuals,
+// interactions and accessibility; it is not cloned or annotated.
+function nativeIds(document) {
+  return [...strip(document).querySelectorAll('[data-row-key^="session:"]')]
+    .map(element => element.getAttribute('data-row-key').slice('session:'.length));
+}
+
+test('扁平工作区列表带官方工作区行时也搬动原生行', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+    { id: 'ws2', rows: sessionRow('run-old', '设计评审') },
+  ], { flat: true });
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const tree = document.getElementById('workspace-tree');
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true);
+    assert.equal(tree.contains(row), false, '扁平列表同样不保留重复行');
+    assert.deepEqual(headings(document), ['运行中 1']);
+    dispose();
+    assert.equal(tree.contains(row), true, '停用后回到扁平列表原位');
+    assert.equal(strip(document), null);
+  } finally { dom.window.close(); }
+});
+
+test('原生会话行搬入关注栏，官方分组不再重复且行本身不被改写', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') + sessionRow('run-old', '设计评审') },
+    { id: 'ws2', rows: sessionRow('done-1', '迁移文档') + sessionRow('idle-1', '空闲会话') },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+    pinned: ['idle-1'],
+    markup,
+  });
+  try {
+    const element = strip(document);
+    const nativeRow = id => document.querySelector(`[data-row-key="session:${id}"]`);
+    for (const id of ['idle-1', 'run-new', 'done-1']) {
+      assert.equal(element.contains(nativeRow(id)), true, `${id} 的原生行在关注栏`);
+    }
+    assert.equal(element.contains(nativeRow('run-old')), false, '不在关注栏的会话留在原生列表');
+    const sections = [...document.querySelectorAll('#workspace-tree > .group-section')];
+    assert.equal(sections[0].querySelector('[data-row-key="session:run-new"]'), null, '原生分组不再重复');
+    assert.equal(sections[1].querySelector('[data-row-key="session:done-1"]'), null);
+    assert.deepEqual(groups(document), ['pinned', 'running', 'unread']);
+    assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
+    for (const group of element.querySelectorAll('[data-dk-attention-group]')) {
+      assert.equal(group.firstElementChild.getAttribute('data-dk-attention-heading'), '');
+      assert.ok(group.querySelector('[data-row-key^="session:"]')?.matches('[role=treeitem]'));
+    }
+    assert.equal(document.querySelector('[data-dk-attention-row]'), null, '没有复刻的自绘行');
+    const pinnedRow = nativeRow('idle-1');
+    assert.equal(pinnedRow.getAttribute('role'), 'treeitem');
+    assert.equal(pinnedRow.hasAttribute('data-dk-attention-id'), false);
+    assert.equal(pinnedRow.hasAttribute('data-dk-attention-state'), false);
+    let clicks = 0;
+    pinnedRow.addEventListener('click', () => { clicks++; });
+    pinnedRow.click();
+    assert.equal(clicks, 1, '同一节点上的原生监听保留');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('原生行按置顶顺序与各段更新时间排列', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-old', '设计评审') + sessionRow('done-1', '迁移文档') },
+    { id: 'ws2', rows: sessionRow('idle-1', '空闲会话') + sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, dispose } = setup({
+    rows: rowsFixture().map(row => ({ ...row, updatedAt: row.id === 'run-new' ? 9 : row.id === 'run-old' ? 1 : 5 })),
+    statuses: {
+      'run-new': { running: true },
+      'run-old': { running: true },
+      'done-1': { completionUnread: true },
+    },
+    pinned: ['idle-1', 'run-old'],
+    markup,
+  });
+  try {
+    assert.deepEqual(headings(document), ['置顶 2', '运行中 1', '未读 1']);
+    assert.deepEqual(nativeIds(document), ['idle-1', 'run-old', 'run-new', 'done-1'],
+      '置顶段按最近置顶、状态段按更新时间倒序');
+    assert.equal(document.querySelector('[data-row-key="session:run-old"]')
+      .closest('[data-dk-attention-group]').getAttribute('data-dk-attention-group'), 'pinned',
+    '置顶优先于状态，不在运行中段重复');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('原生未渲染的会话消失在关注栏，不退回自绘行', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+    { id: 'ws2', rows: '' },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: {
+      'run-new': { running: true },
+      'done-1': { completionUnread: true },
+      'run-old': { pendingInteraction: true },
+    },
+    markup,
+  });
+  try {
+    assert.deepEqual(headings(document), ['运行中 1'], '只计数真正搬入的行');
+    assert.deepEqual(nativeIds(document), ['run-new']);
+    assert.equal(document.querySelector('[data-dk-attention-row]'), null, '缺行不触发自绘兜底');
+    assert.equal(document.querySelector('[data-row-key="session:done-1"]'), null);
+    assert.equal(document.querySelector('[data-row-key="session:run-old"]'), null);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('原生分组折叠到没有会话行时关注栏隐藏，不回退自绘行', () => {
+  const markup = groupedSidebarMarkup([{ id: 'ws1', rows: '' }]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    assert.equal(hidden(document), true);
+    assert.equal(document.querySelector('[data-dk-attention-row]'), null);
+    assert.deepEqual(headings(document), []);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('停用后原生行按原顺序归位，关注栏标题全部移除', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') + sessionRow('run-old', '设计评审') },
+    { id: 'ws2', rows: sessionRow('done-1', '迁移文档') },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true }, 'done-1': { completionUnread: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const heading = section.querySelector('[data-row-key="workspace:ws1"]');
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const runNew = document.querySelector('[data-row-key="session:run-new"]');
+    const runOld = document.querySelector('[data-row-key="session:run-old"]');
+    assert.equal(strip(document).contains(runNew), true);
+    assert.equal(strip(document).contains(runOld), true);
+    dispose();
+    assert.equal(strip(document), null);
+    assert.deepEqual([...section.children], [heading, runNew, runOld, overflow],
+      '同一批原生节点回到原位置与原顺序');
+    assert.equal(document.querySelector('[data-dk-attention-heading]'), null);
+    assert.equal(document.querySelector('[data-dk-attention-group]'), null);
+  } finally { dom.window.close(); }
+});
+
+test('搜索展开时归还原生行，收起后重新搬入', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true);
+    const search = document.getElementById('workspace-search');
+    search.setAttribute('aria-expanded', 'true');
+    await settle(dom.window);
+    assert.equal(hidden(document), true);
+    assert.equal(section.contains(row), true, '搜索时行回到原生分组，不被隐藏的栏吞掉');
+    search.setAttribute('aria-expanded', 'false');
+    await settle(dom.window);
+    assert.equal(hidden(document), false);
+    assert.equal(strip(document).contains(row), true);
+    assert.equal(section.contains(row), false);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('官方重建原生行后重新定位并搬入关注栏', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const previous = document.querySelector('[data-row-key="session:run-new"]');
+    const replacement = document.createElement('div');
+    replacement.setAttribute('data-row-key', 'session:run-new');
+    replacement.setAttribute('role', 'treeitem');
+    replacement.textContent = '重构登录模块';
+    // Official React render creates a fresh row in the native section while
+    // the previously moved node is outside its tree.
+    section.insertBefore(replacement, overflow);
+    await settle(dom.window);
+    assert.equal(strip(document).contains(replacement), true, '重建后的行被搬到同一分组');
+    assert.equal(section.contains(replacement), false);
+    assert.equal(strip(document).querySelectorAll('[data-row-key="session:run-new"]').length, 1, '不残留重复行');
+    assert.equal(previous.isConnected, false);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('HoverCard 包装随原生行整体搬动，状态提示不丢失', () => {
+  const wrapped = `<span>${sessionRow('run-new', '重构登录模块')}<span role="status">已复制</span></span>`;
+  const markup = groupedSidebarMarkup([{ id: 'ws1', rows: wrapped }]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    const unit = row.parentElement;
+    assert.equal(unit.tagName, 'SPAN');
+    assert.equal(strip(document).contains(unit), true, '包装一起搬动，不拆开 HoverCard');
+    assert.equal(strip(document).contains(row), true);
+    assert.equal(unit.querySelector('[role=status]').textContent, '已复制');
+    assert.equal(unit.closest('[data-dk-attention-group]').getAttribute('data-dk-attention-group'), 'running');
+    assert.equal(row.hasAttribute('data-dk-attention-id'), false);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('原生结构无法识别时保留自绘行作为回退', () => {
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    const self = document.querySelector('[data-dk-attention-row][data-dk-attention-id="run-new"]');
+    assert.ok(self, '扁平/未知结构仍显示自绘行');
+    assert.equal(self.getAttribute('role'), 'treeitem');
+    const native = document.querySelector('[data-row-key="session:run-new"]');
+    assert.ok(native, '原生行不被搬动');
+    assert.equal(strip(document).contains(native), false);
+    assert.deepEqual(headings(document), ['运行中 1']);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('点击原生行确认本地未读，行离开关注栏并归还原生分组', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true);
+    // The main view was on this Session, so the host does not set its unread
+    // flag; the strip keeps the observed finish locally until the row is used.
+    attention.set({ 'run-new': { running: false, completionUnread: false } });
+    await settle(dom.window);
+    assert.deepEqual(groups(document), ['unread']);
+    assert.equal(strip(document).contains(row), true);
+    row.click();
+    await settle(dom.window);
+    assert.equal(strip(document).contains(row), false, '点击即确认，行离开关注栏');
+    assert.equal(section.contains(row), true, '确认后回到原生分组');
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('搬进关注栏的行不继承 Fork 缩进，停用后恢复宿主原始顺序', async () => {
+  // The host order is child before parent; only the Fork view reorders them.
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('b', 'B') + sessionRow('a', 'A') },
+  ]);
+  const { dom, document, attention, dispose } = setup({
+    rows: [
+      { id: 'a', title: 'A', updatedAt: 2 },
+      { id: 'b', title: 'B', parentId: 'a', updatedAt: 1 },
+    ],
+    statuses: {},
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const heading = section.querySelector('[data-row-key="workspace:ws1"]');
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const parent = document.querySelector('[data-row-key="session:a"]');
+    const child = document.querySelector('[data-row-key="session:b"]');
+    assert.ok(parent.querySelector('[data-dk-branch-toggle]'), '先按 Fork 树标注父行');
+    assert.equal(child.getAttribute('aria-level'), '2');
+    attention.set({ a: { running: true } });
+    await settle(dom.window);
+    assert.equal(strip(document).contains(parent), true);
+    assert.equal(parent.hasAttribute('data-dk-branch-row'), false);
+    assert.equal(parent.hasAttribute('data-dk-branch-depth'), false);
+    assert.equal(parent.querySelector('[data-dk-branch-toggle]'), null, '关注栏行不带分支按钮');
+    assert.equal(parent.getAttribute('aria-level'), null);
+    assert.equal(section.contains(child), true);
+    assert.equal(child.getAttribute('aria-level'), null, '父行搬走后子行回到根级');
+    dispose();
+    assert.deepEqual([...section.children], [heading, child, parent, overflow],
+      '停用先把搬走的行放回，再按宿主原始 Fork 顺序归位');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('会话键存在但行结构变化时回退到自绘行', () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: '<button data-row-key="session:run-new">重构登录模块</button>' },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const self = document.querySelector('[data-dk-attention-row][data-dk-attention-id="run-new"]');
+    assert.ok(self, '无法识别的行不掏空关注栏');
+    const native = document.querySelector('button[data-row-key="session:run-new"]');
+    assert.ok(native);
+    assert.equal(strip(document).contains(native), false, '未知形状的原生节点不被挪动');
+    assert.deepEqual(headings(document), ['运行中 1']);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('构建产物同样搬动原生行，停用后归还原位', async () => {
+  const sessions = makeSessions(rowsFixture());
+  const attention = makeAttention();
+  attention.set({ 'run-new': { running: true } });
+  const workspaces = makeWorkspaces();
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') + sessionRow('run-old', '设计评审') },
+  ]);
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${markup}</body></html>`, {
+    url: 'http://localhost/', pretendToBeVisual: true,
+  });
+  const { document } = dom.window;
+  let client;
+  const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  // Only the ModuleLoader/Context boundary is substituted, not the row move.
+  runInNewContext(code, {
+    window: { __ModuleLoader__: { load(definition) { client = definition.factory(); } } },
+    document,
+  });
+  const disposers = [];
+  const services = {
+    sessions,
+    workspaces,
+    uiSession: { sessionStatus: attention.status },
+    uiWorkspace: { openSession: id => attention.openSession(id) },
+  };
+  try {
+    client.apply({
+      effect(start) { disposers.push(start()); },
+      inject(names, activate) {
+        const scope = { effect(start) { disposers.push(start()); } };
+        for (const name of names) scope[name] = services[name];
+        activate(scope);
+      },
+    });
+    await settle(dom.window);
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true, '构建产物把原生行搬进关注栏');
+    assert.equal(section.contains(row), false);
+    for (const stop of disposers.splice(0).reverse()) stop();
+    assert.equal(strip(document), null);
+    assert.equal(section.contains(row), true, '构建产物停用后把原生行放回原位');
+    assert.equal(document.querySelector('[data-dk-attention-heading]'), null);
   } finally { for (const stop of disposers) stop(); dom.window.close(); }
 });
