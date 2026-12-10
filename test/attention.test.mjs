@@ -1166,6 +1166,91 @@ test('HoverCard 包装随原生行整体搬动，状态提示不丢失', () => {
   } finally { dispose(); dom.window.close(); }
 });
 
+test('搬入关注栏的会话归档后从关注栏消失，不把旧节点插回原生分组', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, workspaces, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true);
+    workspaces.set({ archivedSessionIds: ['run-new'] });
+    await settle(dom.window);
+    assert.equal(strip(document).contains(row), false, '归档后从关注栏消失');
+    assert.equal(section.contains(row), false, '不把归档行重新插回原生分组');
+    assert.equal(row.isConnected, false);
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('会话不再关注且官方已重建行时，旧节点不重复插回', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const section = document.querySelector('[data-row-key="workspace:ws1"]').parentElement;
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const previous = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(previous), true);
+    // The official list renders a fresh row while the previous node is still
+    // in the strip; clearing the status must not restore that orphan too.
+    const replacement = document.createElement('div');
+    replacement.setAttribute('data-row-key', 'session:run-new');
+    replacement.setAttribute('role', 'treeitem');
+    replacement.textContent = '重构登录模块';
+    attention.set({});
+    section.insertBefore(replacement, overflow);
+    await settle(dom.window);
+    const current = [...section.querySelectorAll('[data-row-key="session:run-new"]')];
+    assert.equal(current.length, 1, '原生分组只保留官方新节点');
+    assert.equal(current[0], replacement);
+    assert.equal(previous.isConnected, false);
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('搬入关注栏后原生分组折叠，行从关注栏消失，展开后新行重新搬入', async () => {
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const { dom, document, dispose } = setup({
+    statuses: { 'run-new': { running: true } },
+    markup,
+  });
+  try {
+    const heading = document.querySelector('[data-row-key="workspace:ws1"]');
+    const section = heading.parentElement;
+    const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
+    const row = document.querySelector('[data-row-key="session:run-new"]');
+    assert.equal(strip(document).contains(row), true);
+    // The host reports the group collapsed; official rows are no longer part
+    // of its tree, so the moved row must disappear as well.
+    heading.setAttribute('aria-expanded', 'false');
+    await settle(dom.window);
+    assert.equal(row.isConnected, false);
+    assert.equal(strip(document).contains(row), false);
+    assert.equal(hidden(document), true);
+    // Expanding renders a fresh official row; the strip picks it up again.
+    heading.setAttribute('aria-expanded', 'true');
+    const fresh = document.createElement('div');
+    fresh.setAttribute('data-row-key', 'session:run-new');
+    fresh.setAttribute('role', 'treeitem');
+    fresh.textContent = '重构登录模块';
+    section.insertBefore(fresh, overflow);
+    await settle(dom.window);
+    assert.equal(strip(document).contains(fresh), true);
+    assert.equal(section.contains(fresh), false);
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('原生结构无法识别时保留自绘行作为回退', () => {
   const { dom, document, dispose } = setup({
     statuses: { 'run-new': { running: true } },
