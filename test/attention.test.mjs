@@ -455,6 +455,51 @@ test('长工作区名在标签内截断，完整名称保留在 title 属性', (
   } finally { dispose(); dom.window.close(); }
 });
 
+// Regression: hidden row actions occupied their 3 × 24px hit area, so a pinned
+// row's trailing badge stopped at the actions' left edge instead of the row's
+// content edge. JSDOM does not lay out, so this pins the CSS contract and the
+// per-row width that the hover/menu/focus rules consume.
+test('置顶行空闲时行尾操作不占宽，悬停或菜单打开时才让出按钮宽度', () => {
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1'],
+    workspaceItems: [{ id: 'ws1', title: '前端项目', sessionIds: ['idle-1'] }],
+    contextMenus: makeContextMenus(),
+  });
+  try {
+    const row = rows(document)[0];
+    const actions = row.querySelector('[data-dk-attention-actions]');
+    const { getComputedStyle } = dom.window;
+    assert.equal(getComputedStyle(row).position, 'relative', '行是按钮绝对定位的包含块');
+    assert.equal(getComputedStyle(actions).position, 'absolute', '按钮槽脱离文档流，空闲时不占宽');
+    assert.equal(row.style.getPropertyValue('--dk-attention-actions-space'), '74px',
+      '三个 24px 按钮加 2px 间距，悬停时按实际按钮数让出');
+    assert.equal(getComputedStyle(row).paddingInlineEnd, '8px', '空闲态不预留按钮宽度');
+    row.setAttribute('data-dk-attention-menu-open', '');
+    assert.equal(getComputedStyle(row).paddingInlineEnd, '82px',
+      '菜单打开时按 74px 按钮宽度加基础 8px 预留');
+    row.removeAttribute('data-dk-attention-menu-open');
+    assert.equal(getComputedStyle(row).paddingInlineEnd, '8px', '菜单关闭后恢复空闲宽度');
+    document.documentElement.setAttribute('data-input-modality', 'keyboard');
+    row.focus();
+    assert.equal(getComputedStyle(row).paddingInlineEnd, '82px', '键盘聚焦时同样让出按钮宽度');
+    row.blur();
+    document.documentElement.removeAttribute('data-input-modality');
+
+    const css = document.querySelector('[data-dk-dsh-navigation-fold-style]').textContent;
+    const reserve = 'padding-inline-end:calc(8px + var(--dk-attention-actions-space,0px))';
+    assert.ok(css.includes(`@media(hover:hover){[data-dk-attention-row]:hover{${reserve}}}`),
+      '悬停时让出按钮宽度');
+    assert.ok(css.includes(`[data-dk-attention-row][data-dk-attention-menu-open]{${reserve}}`),
+      '菜单保持打开时按钮仍可见，宽度继续保留');
+    assert.ok(css.includes(`html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{${reserve}}`),
+      '键盘聚焦时按钮可见，宽度同样让出');
+    assert.ok(css.includes(`@media(hover:none){[data-dk-attention-action]{visibility:visible}[data-dk-attention-row]{${reserve}}}`),
+      '触屏上按钮常显，行始终保留宽度');
+    assert.ok(css.includes('[data-dk-attention-row]{display:flex;position:relative;align-items:center;width:100%;height:32px;box-sizing:border-box;margin:0;padding:0 8px;'),
+      '行基础右内边距仍为 8px，不为不可见按钮常留空间');
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('workspaces 快照没有 items 时置顶行只少标签，其余分组照常', () => {
   const { dom, document, dispose } = setup({
     pinned: ['idle-1'],
@@ -746,6 +791,8 @@ test('缺少宿主服务时只少对应图标，行仍可打开会话', async ()
   try {
     const row = rows(first.document)[0];
     assert.deepEqual(rowActions(row), ['archive', 'pin']);
+    assert.equal(row.style.getPropertyValue('--dk-attention-actions-space'), '50px',
+      '只有两个按钮时只让出 50px，不多留一个槽位');
     row.click();
     assert.deepEqual(first.attention.opened, ['run-new']);
   } finally { first.dispose(); first.dom.window.close(); }
@@ -759,6 +806,8 @@ test('缺少宿主服务时只少对应图标，行仍可打开会话', async ()
     second.bindContextMenus(contextMenus);
     await settle(second.dom.window);
     assert.deepEqual(rowActions(rows(second.document)[0]), ['menu']);
+    assert.equal(rows(second.document)[0].style.getPropertyValue('--dk-attention-actions-space'), '26px',
+      '只有一个按钮时只让出 26px');
   } finally { second.dispose(); second.dom.window.close(); }
 
   // One host action available: only that icon is added.
@@ -1001,6 +1050,10 @@ test('onBindAttention 绑定后才出现，解绑后隐藏（Cordis 注入契约
     await settle(dom.window);
     assert.equal(hidden(document), false);
     assert.deepEqual(headings(document), ['运行中 1']);
+    assert.equal(rows(document)[0].querySelector('[data-dk-attention-actions]'), null,
+      '没有任何可用动作时不渲染按钮槽');
+    assert.equal(rows(document)[0].style.getPropertyValue('--dk-attention-actions-space'), '',
+      '没有动作也就没有需要让出的宽度');
     rows(document)[0].click();
     assert.deepEqual(attention.opened, ['run-new']);
     release();

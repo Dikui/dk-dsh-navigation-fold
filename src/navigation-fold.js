@@ -98,7 +98,7 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-attention-group]{display:flex;flex-direction:column;min-width:0}
 [data-dk-attention-group]+[data-dk-attention-group]{padding-top:4px}
 [data-dk-attention-heading]{padding:2px 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,currentColor));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-[data-dk-attention-row]{display:flex;align-items:center;width:100%;height:32px;box-sizing:border-box;margin:0;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));border:0;border-radius:var(--dsw-radius-md,6px);background:transparent;color:var(--dsw-alias-label-primary,currentColor);font:inherit;font-size:14px;line-height:20px;text-align:start;cursor:pointer;-webkit-app-region:no-drag}
+[data-dk-attention-row]{display:flex;position:relative;align-items:center;width:100%;height:32px;box-sizing:border-box;margin:0;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));border:0;border-radius:var(--dsw-radius-md,6px);background:transparent;color:var(--dsw-alias-label-primary,currentColor);font:inherit;font-size:14px;line-height:20px;text-align:start;cursor:pointer;-webkit-app-region:no-drag}
 @media(hover:hover){[data-dk-attention-row]:hover{background-color:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}}
 [data-dk-attention-row]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:-2px}
 [data-dk-attention-slot]{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:20px}
@@ -108,18 +108,23 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-attention-row][data-dk-attention-state=unread] [data-dk-attention-dot]{background:var(--dsw-alias-state-done-primary,var(--dsw-alias-state-success-primary,#2ea043))}
 [data-dk-attention-title]{flex:1;min-width:0;margin-inline-start:var(--dsh-sidebar-label-gap,6px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Pinned rows name the owning workspace beside the title. The badge is a
-   non-shrinking right slot: the title ellipsizes first, while the auto margin
-   pins every badge edge to the same trailing column. The text truncates inside
-   the slot and the title attribute keeps the full name reachable. */
+   non-shrinking right slot: the title ellipsizes first, and the badge sits at
+   the row's trailing content edge while the row actions are out of the layout.
+   When the actions appear they take their width from that edge, so the badge
+   and title move left together. The text truncates inside the slot and the
+   title attribute keeps the full name reachable. */
 [data-dk-attention-workspace]{display:inline-flex;flex:none;align-items:center;gap:4px;max-width:var(--dsh-attention-workspace-max,96px);margin-inline-start:auto;padding:0 6px;height:20px;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.18));border-radius:var(--dsw-radius-md,6px);color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,currentColor));font-size:12px;line-height:16px;overflow:hidden;white-space:nowrap}
 [data-dk-attention-workspace] svg{display:block;flex:none;width:12px;height:12px;pointer-events:none}
 [data-dk-attention-workspace-title]{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @container dk-attention (max-width:240px){[data-dk-attention-workspace]{display:none}}
 /* Trailing row actions mirror the native session row: menu, archive, pin.
-   They keep their 24px hit area while invisible, so the title never shifts
-   when they appear. Rows are our own nodes, so row hover, an open host menu,
-   and keyboard-modality focus are the visibility signals; touch keeps them. */
-[data-dk-attention-actions]{display:inline-flex;flex:none;align-items:center;margin-inline-start:2px}
+   They are positioned against the row's trailing content edge, so invisible
+   actions take no width and the title/badge can reach that edge. When they
+   become visible the row reserves exactly their width (set per row from the
+   number of actions) and the title/badge move left by that much. Rows are our
+   own nodes, so row hover, an open host menu, and keyboard-modality focus are
+   the visibility signals; touch keeps them visible and keeps the space. */
+[data-dk-attention-actions]{position:absolute;inset-inline-end:8px;top:50%;transform:translateY(-50%);display:inline-flex;flex:none;align-items:center}
 [data-dk-attention-action]{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary,currentColor);cursor:pointer;visibility:hidden;-webkit-app-region:no-drag}
 [data-dk-attention-action] svg{display:block;width:14px;height:14px;pointer-events:none}
 [data-dk-attention-action]:hover{color:var(--dsw-alias-label-primary,currentColor)}
@@ -128,7 +133,10 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-attention-row]:hover [data-dk-attention-action],
 [data-dk-attention-row][data-dk-attention-menu-open] [data-dk-attention-action],
 html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within [data-dk-attention-action]{visibility:visible}
-@media(hover:none){[data-dk-attention-action]{visibility:visible}}
+@media(hover:hover){[data-dk-attention-row]:hover{padding-inline-end:calc(8px + var(--dk-attention-actions-space,0px))}}
+[data-dk-attention-row][data-dk-attention-menu-open]{padding-inline-end:calc(8px + var(--dk-attention-actions-space,0px))}
+html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{padding-inline-end:calc(8px + var(--dk-attention-actions-space,0px))}
+@media(hover:none){[data-dk-attention-action]{visibility:visible}[data-dk-attention-row]{padding-inline-end:calc(8px + var(--dk-attention-actions-space,0px))}}
 `;
   document.head.append(style);
 
@@ -960,7 +968,13 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within [data-
             });
             actions.append(pin);
           }
-          if (actions.childElementCount) row.append(actions);
+          if (actions.childElementCount) {
+            // Absolute actions do not widen the row; the hover/focus rules
+            // reserve this exact width (buttons plus the 2px gap) only while
+            // the actions are visible.
+            row.style.setProperty('--dk-attention-actions-space', `${actions.childElementCount * 24 + 2}px`);
+            row.append(actions);
+          }
           group.append(row);
         }
         fragment.append(group);
