@@ -90,9 +90,9 @@ function makeSessions(rows) {
   };
 }
 
-function makeWorkspaces({ pinned = [], archived = [] } = {}) {
+function makeWorkspaces({ pinned = [], archived = [], items = [] } = {}) {
   const listeners = new Set();
-  let state = { items: [], pinnedSessionIds: [...pinned], archivedSessionIds: [...archived] };
+  let state = { items: [...items], pinnedSessionIds: [...pinned], archivedSessionIds: [...archived] };
   return {
     list: {
       getSnapshot: () => state,
@@ -190,12 +190,12 @@ function groupedSidebarMarkup(sections) {
   </div>`;
 }
 
-function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], delayed = false, listArea = false,
-  contextMenus, markup } = {}) {
+function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], workspaceItems = [], delayed = false,
+  listArea = false, contextMenus, markup } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
-  const workspaces = makeWorkspaces({ pinned, archived });
+  const workspaces = makeWorkspaces({ pinned, archived, items: workspaceItems });
   const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head><style>
     #sidebar{font:14px/20px sans-serif;--dsh-sidebar-row-padding:12px;--dsh-sidebar-label-gap:6px}
   </style></head><body>${markup ?? sidebarMarkup({ listArea })}</body></html>`, {
@@ -229,6 +229,12 @@ function rowActions(row) {
 }
 function headings(document) {
   return [...document.querySelectorAll('[data-dk-attention-heading]')].map(element => element.textContent);
+}
+function badges(document) {
+  return [...document.querySelectorAll('[data-dk-attention-workspace]')];
+}
+function badgeText(row) {
+  return row.querySelector('[data-dk-attention-workspace-title]')?.textContent;
 }
 function groups(document) {
   return [...document.querySelectorAll('[data-dk-attention-group]')]
@@ -344,6 +350,123 @@ test('手动置顶的会话在关注栏单独成组，优先于状态分组', ()
   } finally { dispose(); dom.window.close(); }
 });
 
+test('置顶行显示所属工作区标签，状态段的行没有标签', () => {
+  const workspaceItems = [
+    { id: 'ws-front', title: '前端项目', path: '/work/frontend', sessionIds: ['idle-1', 'run-new'] },
+    { id: 'ws-back', title: '后端项目', path: '/work/backend', sessionIds: ['run-old'] },
+  ];
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1', 'run-old'],
+    statuses: { 'run-new': { running: true } },
+    workspaceItems,
+  });
+  try {
+    const [idle, runOld, runNew] = rows(document);
+    assert.equal(badgeText(idle), '前端项目');
+    assert.equal(badgeText(runOld), '后端项目');
+    assert.equal(runNew.querySelector('[data-dk-attention-workspace]'), null,
+      '状态段仍是状态集合，不显示工作区归属');
+    const badge = idle.querySelector('[data-dk-attention-workspace]');
+    assert.equal(badge.title, '前端项目', 'hover 给出完整工作区名');
+    assert.equal(badge.getAttribute('data-dk-attention-workspace-id'), 'ws-front');
+    assert.equal(badge.getAttribute('data-dk-attention-workspace-path'), '/work/frontend');
+    assert.equal(badge.querySelector('svg').getAttribute('aria-hidden'), 'true',
+      '文件夹字形只解释标签，不进入可访问名称');
+    assert.equal(idle.querySelector('[data-dk-attention-slot] [data-dk-attention-dot]')
+      .getAttribute('aria-hidden'), 'true', '行首状态点结构不变');
+    assert.deepEqual([...idle.children].map(element =>
+      element.hasAttribute('data-dk-attention-slot') ? 'slot'
+        : element.hasAttribute('data-dk-attention-title') ? 'title'
+          : element.hasAttribute('data-dk-attention-workspace') ? 'badge'
+            : element.hasAttribute('data-dk-attention-actions') ? 'actions' : 'other'),
+    ['slot', 'title', 'badge', 'actions'], '标签在标题右侧、行尾操作之前');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('未分组、未知 id 与空标题的置顶会话没有标签，行照常显示', () => {
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1', 'done-1', 'run-old'],
+    workspaceItems: [
+      { id: 'ws-empty', title: '   ', sessionIds: ['idle-1'] },
+      { id: 'ws-other', title: '其他项目', sessionIds: ['run-new'] },
+    ],
+  });
+  try {
+    assert.equal(rows(document).length, 3, '没有归属的置顶行仍然显示');
+    assert.deepEqual(rows(document).map(row => row.getAttribute('data-dk-attention-id')),
+      ['idle-1', 'done-1', 'run-old']);
+    assert.equal(badges(document).length, 0, '不留空胶囊，也不猜归属');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('同一工作区的多条置顶显示同一工作区标题，按 items 顺序取首个归属', () => {
+  const items = [
+    { id: 'ws-first', title: '第一个工作区', sessionIds: ['idle-1', 'run-old'] },
+    { id: 'ws-second', title: '第二个工作区', sessionIds: ['idle-1', 'done-1'] },
+  ];
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1', 'run-old'],
+    workspaceItems: items,
+  });
+  try {
+    assert.deepEqual(rows(document).map(badgeText), ['第一个工作区', '第一个工作区']);
+    assert.equal(items.find(item => item.id === 'ws-first').title, badgeText(rows(document)[0]),
+      '标签文案与工作区快照标题同源同文');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('工作区改名、移动或消失后置顶标签即时更新', async () => {
+  const { dom, document, workspaces, dispose } = setup({
+    pinned: ['idle-1'],
+    workspaceItems: [{ id: 'ws1', title: '旧名称', sessionIds: ['idle-1'] }],
+  });
+  try {
+    const badge = () => rows(document)[0].querySelector('[data-dk-attention-workspace]');
+    assert.equal(badge().textContent, '旧名称');
+    workspaces.set({ items: [{ id: 'ws1', title: '改名后的工作区', sessionIds: ['idle-1'] }] });
+    await settle(dom.window);
+    assert.equal(badge().textContent, '改名后的工作区');
+    assert.equal(badge().title, '改名后的工作区');
+    workspaces.set({ items: [{ id: 'ws2', title: '另一个工作区', sessionIds: ['idle-1'] }] });
+    await settle(dom.window);
+    assert.equal(badge().textContent, '另一个工作区');
+    assert.equal(badge().getAttribute('data-dk-attention-workspace-id'), 'ws2');
+    workspaces.set({ items: [] });
+    await settle(dom.window);
+    assert.equal(badge(), null, '归属消失后只撤标签');
+    assert.equal(rows(document).length, 1, '置顶行仍在');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('长工作区名在标签内截断，完整名称保留在 title 属性', () => {
+  const longTitle = '这是一个名称非常长需要省略显示的工作区';
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1'],
+    workspaceItems: [{ id: 'ws-long', title: longTitle, sessionIds: ['idle-1'] }],
+  });
+  try {
+    const badge = rows(document)[0].querySelector('[data-dk-attention-workspace]');
+    assert.equal(badge.title, longTitle);
+    assert.equal(badge.querySelector('[data-dk-attention-workspace-title]').textContent, longTitle);
+    const style = dom.window.getComputedStyle(badge.querySelector('[data-dk-attention-workspace-title]'));
+    assert.equal(style.overflow, 'hidden');
+    assert.equal(style.textOverflow, 'ellipsis');
+    assert.equal(style.whiteSpace, 'nowrap');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('workspaces 快照没有 items 时置顶行只少标签，其余分组照常', () => {
+  const { dom, document, dispose } = setup({
+    pinned: ['idle-1'],
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+    assert.equal(badges(document).length, 0, '没有归属数据就不显示标签');
+    assert.equal(rows(document).length, 2, '置顶段和状态段都不消失');
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('取消置顶或归档后置顶分组实时消失，状态分组接管', async () => {
   const { dom, document, workspaces, dispose } = setup({
     statuses: { 'run-old': { running: true } },
@@ -372,12 +495,17 @@ test('onBindWorkspaces 晚绑定后出现置顶分组，解绑后恢复状态分
     const releaseAttention = bind({ status: attention.status, openSession: id => attention.openSession(id) });
     await settle(dom.window);
     assert.deepEqual(headings(document), ['运行中 1']);
-    const releaseWorkspaces = bindWorkspaces(makeWorkspaces({ pinned: ['idle-1'] }));
+    const releaseWorkspaces = bindWorkspaces(makeWorkspaces({
+      pinned: ['idle-1'],
+      items: [{ id: 'ws1', title: '晚绑定的工作区', sessionIds: ['idle-1'] }],
+    }));
     await settle(dom.window);
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+    assert.equal(badgeText(rows(document)[0]), '晚绑定的工作区', '晚绑定快照同样带来工作区标签');
     releaseWorkspaces();
     await settle(dom.window);
     assert.deepEqual(headings(document), ['运行中 1']);
+    assert.equal(badges(document).length, 0, '解绑后标签随置顶分组一起移除');
     releaseAttention();
     await settle(dom.window);
     assert.equal(hidden(document), true);
@@ -887,7 +1015,10 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   const sessions = makeSessions(fixture);
   const attention = makeAttention();
   attention.set({ 'run-new': { running: true }, 'done-1': { completionUnread: true } });
-  const workspaces = makeWorkspaces({ pinned: ['idle-1'] });
+  const workspaces = makeWorkspaces({
+    pinned: ['idle-1'],
+    items: [{ id: 'ws1', title: '前端项目', sessionIds: ['idle-1', 'run-new'] }],
+  });
   const contextMenus = makeContextMenus();
   const markup = groupedSidebarMarkup([
     { id: 'ws1', rows: sessionRow('idle-1', '空闲会话') + sessionRow('run-new', '重构登录模块') },
@@ -930,6 +1061,8 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
     assert.deepEqual(rowActions(rows(document)[0]), ['menu', 'archive', 'pin'],
       '构建产物把三个行尾操作接到注入的宿主服务');
+    assert.equal(badgeText(rows(document)[0]), '前端项目',
+      '构建产物从 workspaces.list 快照渲染置顶行的所属工作区');
     rows(document)[0].querySelector('[data-dk-attention-action=pin]').click();
     assert.deepEqual(attention.unpinned, ['idle-1'], '构建产物调用 uiWorkspace.unpinSession');
     rows(document)[0].dispatchEvent(new dom.window.MouseEvent('contextmenu', {
