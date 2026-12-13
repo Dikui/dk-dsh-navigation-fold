@@ -1144,28 +1144,32 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     return release;
   }
   if (options.contextMenus) bindContextMenus(options.contextMenus);
+  let unsubscribeStatus;
   function bindAttention(services) {
     if (disposed) return () => {};
-    unbindAttention?.();
-    attention = services && typeof services === 'object' ? services : undefined;
-    // Baseline before the first subscription callback, so a Session that was
-    // already running when this plugin bound is tracked from its next event.
-    trackCompletionStatuses();
-    let unsubscribe;
-    try {
-      unsubscribe = attention?.status?.subscribe?.(() => {
-        trackCompletionStatuses();
-        schedule();
-      });
-    } catch { /* The status feed is optional. */ }
+    const next = services && typeof services === 'object' ? services : undefined;
+    // Action scopes can change independently. Only replace the subscription
+    // and its local unread history when the underlying status feed changes.
+    const changed = attention?.status !== next?.status;
+    if (changed) unbindAttention?.();
+    attention = next;
+    if (changed) {
+      trackCompletionStatuses();
+      try {
+        unsubscribeStatus = attention?.status?.subscribe?.(() => {
+          trackCompletionStatuses();
+          schedule();
+        });
+      } catch { /* The status feed is optional. */ }
+    }
     const release = () => {
       if (unbindAttention !== release) return;
       unbindAttention = undefined;
       attention = undefined;
-      // Local unread is tied to this bound feed; rebinding starts afresh.
       locallyUnread.clear();
       observedRunning = undefined;
-      try { unsubscribe?.(); } catch { /* Subscription may already be gone. */ }
+      try { unsubscribeStatus?.(); } catch { /* Subscription may already be gone. */ }
+      unsubscribeStatus = undefined;
       schedule();
     };
     unbindAttention = release;

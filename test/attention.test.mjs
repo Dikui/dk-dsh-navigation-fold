@@ -1167,6 +1167,82 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   } finally { for (const stop of disposers) stop(); dom.window.close(); }
 });
 
+// Simulate Cordis activating and disposing individual services without stopping the plugin.
+async function attentionClient(t) {
+  const markup = groupedSidebarMarkup([{ id: 'ws1', rows: sessionRow('run-new', '重构登录模块') }]);
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><body>${markup}</body></html>`, {
+    url: 'http://localhost/', pretendToBeVisual: true,
+  });
+  const { document } = dom.window;
+  const scopes = new Map();
+  const disposers = new Set();
+  t.after(() => {
+    for (const stop of [...disposers].reverse()) stop();
+    dom.window.close();
+  });
+  let client;
+  runInNewContext(await readFile(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window: { __ModuleLoader__: { load(definition) { client = definition.factory(); } } }, document,
+  });
+  client.apply({
+    effect(start) { disposers.add(start()); },
+    inject([name], activate) { scopes.set(name, activate); },
+  });
+  function provide(name, service) {
+    let stop;
+    scopes.get(name)({ [name]: service, effect(start) { stop = start(); } });
+    disposers.add(stop);
+    return () => { disposers.delete(stop); stop(); };
+  }
+  provide('sessions', makeSessions(rowsFixture()));
+  provide('workspaces', makeWorkspaces({ pinned: ['idle-1'], items: [] }));
+  return { document, provide, flush: () => settle(dom.window) };
+}
+
+test('单独解绑关注栏服务后不再响应旧状态或调用旧动作', async t => {
+  const { document, provide, flush } = await attentionClient(t);
+  const attention = makeAttention();
+  attention.set({ 'run-new': { running: true } });
+  const stopStatus = provide('uiSession.sessionStatus', attention.status);
+  const stopActions = provide('uiWorkspace', attention);
+  await flush();
+  assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+  stopActions();
+  await flush();
+  rows(document)[0].click();
+  assert.deepEqual(attention.opened, []);
+  assert.deepEqual(rowActions(rows(document)[0]), []);
+  assert.deepEqual(headings(document), ['置顶 1', '运行中 1']);
+  provide('uiWorkspace', attention);
+  stopStatus();
+  attention.set({ 'run-new': { completionUnread: true } });
+  await flush();
+  assert.deepEqual(headings(document), ['置顶 1']);
+  rows(document)[0].click();
+  assert.deepEqual(attention.opened, ['idle-1']);
+});
+
+test('工作区动作晚绑定及解绑时保留同一状态源的本地未读', async t => {
+  const { document, provide, flush } = await attentionClient(t);
+  const attention = makeAttention();
+  attention.set({ 'run-new': { running: true } });
+  provide('uiSession', { sessionStatus: attention.status });
+  attention.set({ 'run-new': { running: false, completionUnread: false } });
+  await flush();
+  assert.deepEqual(headings(document), ['置顶 1', '未读 1']);
+  const stopActions = provide('uiWorkspace', attention);
+  await flush();
+  assert.deepEqual(headings(document), ['置顶 1', '未读 1']);
+  stopActions();
+  await flush();
+  assert.deepEqual(headings(document), ['置顶 1', '未读 1']);
+  provide('uiWorkspace', attention);
+  rows(document)[1].click();
+  await flush();
+  assert.deepEqual(attention.opened, ['run-new']);
+  assert.deepEqual(headings(document), ['置顶 1']);
+});
+
 test('status falls back to the uiSession.sessionStatus property on newer clients', async () => {
   const fixture = rowsFixture();
   const sessions = makeSessions(fixture);
