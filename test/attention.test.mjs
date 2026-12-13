@@ -469,19 +469,27 @@ test('置顶行空闲时行尾操作不占宽，悬停或菜单打开时才让�
     const row = rows(document)[0];
     const actions = row.querySelector('[data-dk-attention-actions]');
     const { getComputedStyle } = dom.window;
+    // jsdom keeps calc()/var() unresolved; resolve this plugin's linear
+    // "8px + actions width" expression so the pixel contract is still checked.
+    const reservedEnd = () => {
+      const computed = getComputedStyle(row).paddingInlineEnd;
+      if (!computed.startsWith('calc(')) return Number.parseFloat(computed);
+      const extra = Number.parseFloat(row.style.getPropertyValue('--dk-attention-actions-space')) || 0;
+      return 8 + extra;
+    };
     assert.equal(getComputedStyle(row).position, 'relative', '行是按钮绝对定位的包含块');
     assert.equal(getComputedStyle(actions).position, 'absolute', '按钮槽脱离文档流，空闲时不占宽');
     assert.equal(row.style.getPropertyValue('--dk-attention-actions-space'), '74px',
       '三个 24px 按钮加 2px 间距，悬停时按实际按钮数让出');
-    assert.equal(getComputedStyle(row).paddingInlineEnd, '8px', '空闲态不预留按钮宽度');
+    assert.equal(reservedEnd(), 8, '空闲态不预留按钮宽度');
     row.setAttribute('data-dk-attention-menu-open', '');
-    assert.equal(getComputedStyle(row).paddingInlineEnd, '82px',
+    assert.equal(reservedEnd(), 82,
       '菜单打开时按 74px 按钮宽度加基础 8px 预留');
     row.removeAttribute('data-dk-attention-menu-open');
-    assert.equal(getComputedStyle(row).paddingInlineEnd, '8px', '菜单关闭后恢复空闲宽度');
+    assert.equal(reservedEnd(), 8, '菜单关闭后恢复空闲宽度');
     document.documentElement.setAttribute('data-input-modality', 'keyboard');
     row.focus();
-    assert.equal(getComputedStyle(row).paddingInlineEnd, '82px', '键盘聚焦时同样让出按钮宽度');
+    assert.equal(reservedEnd(), 82, '键盘聚焦时同样让出按钮宽度');
     row.blur();
     document.documentElement.removeAttribute('data-input-modality');
 

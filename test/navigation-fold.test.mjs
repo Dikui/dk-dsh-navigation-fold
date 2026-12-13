@@ -16,7 +16,7 @@ function sidebarMarkup() {
     <div data-window-drag="true"><button data-sidebar-toggle="true" type="button">整个侧栏开关</button></div>
     <div data-window-drag="true" id="logo">deepseek HARNESS</div>
     <button id="new-session" type="button">新会话</button>
-    <nav aria-label="功能入口" style="display:flex">
+    <nav aria-label="全局面板" style="display:flex">
       <button type="button">插件</button><button type="button">自媒体工作台</button>
       <button type="button">歸藏设计</button><button type="button">Superagent</button>
       <button type="button">自动化任务</button><button type="button">上下文洞察</button>
@@ -42,7 +42,7 @@ function sidebarMarkupRc2() {
     <button id="new-session" type="button">新会话</button>
     <div id="scroll-region">
       <div id="scroll-area" data-sidebar-scrollport="">
-        <nav aria-label="功能入口" style="display:flex">
+        <nav aria-label="全局面板" style="display:flex">
           <button type="button">插件</button><button type="button">自媒体工作台</button>
           <button type="button">歸藏设计</button><button type="button">Superagent</button>
           <button type="button">自动化任务</button><button type="button">上下文洞察</button>
@@ -103,7 +103,7 @@ test('顶部标签默认展示工作区，切换后只显示所选分组', () =>
     assert.ok(bar);
     assert.equal(bar.getAttribute('role'), 'tablist');
     assert.equal(bar.getAttribute('aria-label'), '侧栏分组');
-    assert.deepEqual([...bar.children].map(child => child.textContent), ['功能导航', '工作区']);
+    assert.deepEqual([...bar.children].map(child => child.textContent), ['全局面板', '工作区']);
     assert.equal(tab(document, 'workspace').getAttribute('aria-selected'), 'true');
     assert.equal(tab(document, 'navigation').getAttribute('aria-selected'), 'false');
     assert.equal(shown(document, 'workspace'), true);
@@ -128,19 +128,25 @@ test('顶部标签默认展示工作区，切换后只显示所选分组', () =>
 });
 
 // small/regression — English host sidebar still showed a Chinese plugin heading (2026-11-08).
-test('英文界面标签取宿主标题与语言，其他语言回退英文', () => {
-  const markup = sidebarMarkup().replace('>工作区<', '>Workspaces<');
+test('标签取宿主标题；英文界面不出现中文文案', () => {
+  const markup = sidebarMarkup()
+    .replace('>工作区<', '>Workspaces<')
+    .replace('aria-label="全局面板"', 'aria-label="Global panels"');
   const english = setup(markup, window => { window.document.documentElement.lang = 'en'; });
   try {
     assert.equal(tab(english.document, 'workspace').textContent, 'Workspaces');
-    assert.equal(tab(english.document, 'navigation').textContent, 'Navigation');
+    assert.equal(tab(english.document, 'navigation').textContent, 'Global panels');
     assert.equal(switcher(english.document).getAttribute('aria-label'), 'Sidebar sections');
   } finally { english.dispose(); english.dom.window.close(); }
+});
+
+test('宿主没有可读导航标签时按语言回退，不出现旧版文案', () => {
+  const markup = sidebarMarkup().replace('aria-label="全局面板"', 'aria-label=""');
   for (const [language, expected] of [
-    ['zh', '功能导航'], ['zh-CN', '功能导航'], ['zh-Hans', '功能导航'],
-    ['en', 'Navigation'], ['en-US', 'Navigation'], ['ja', 'Navigation'], ['', 'Navigation'],
+    ['zh', '全局面板'], ['zh-CN', '全局面板'], ['zh-Hans', '全局面板'],
+    ['en', 'Panels'], ['en-US', 'Panels'], ['ja', 'Panels'], ['', 'Panels'],
   ]) {
-    const { dom, document, dispose } = setup(sidebarMarkup(), window => {
+    const { dom, document, dispose } = setup(markup, window => {
       window.document.documentElement.lang = language;
     });
     try {
@@ -156,11 +162,14 @@ test('原地切换语言或宿主标题只更新文字，不重建标签也不�
     const workspaceTab = tab(document, 'workspace');
     const navigationTab = tab(document, 'navigation');
     navigationTab.click();
-    for (const [language, expected, hostTitle] of [
-      ['en', 'Navigation', 'Workspaces'], ['zh-CN', '功能导航', '工作区'], ['en-US', 'Navigation', 'Sessions'],
+    for (const [language, hostLabel, expected, hostTitle] of [
+      ['en', 'Global panels', 'Global panels', 'Workspaces'],
+      ['zh-CN', '全局面板', '全局面板', '工作区'],
+      ['en-US', 'Panels', 'Panels', 'Sessions'],
     ]) {
-      // First change only <html lang>: the signal lives outside the observed body.
+      // The host localizes its own label; the tab must follow it without rebuilding.
       document.documentElement.lang = language;
+      document.querySelector('nav').setAttribute('aria-label', hostLabel);
       await nextDomUpdate(dom.window);
       assert.equal(switcher(document), bar, '复用标签栏');
       assert.equal(tab(document, 'navigation'), navigationTab, '复用标签');
@@ -406,7 +415,7 @@ test('缺少工作区标题、官方插槽或导航时不接管', () => {
     ['没有标题（窄侧栏结构）', () => sidebarMarkup().replace('<span id="workspace-label">工作区</span>', '')],
     ['没有官方工作区插槽', () => sidebarMarkup().replace('data-slot="sidebar.workspaces"', 'data-slot="other"')],
     ['没有导航', () => sidebarMarkup()
-      .replace('<nav aria-label="功能入口" style="display:flex">', '<div style="display:flex">')
+      .replace('<nav aria-label="全局面板" style="display:flex">', '<div style="display:flex">')
       .replace('</nav>', '</div>')],
     ['两个侧栏', () => `${sidebarMarkup()}${sidebarMarkup().replace(/id="/g, 'id="b-')}`],
   ];
@@ -459,10 +468,11 @@ test('构建产物通过宿主模块入口挂载，插件生命周期结束即�
     client.apply({ effect(start) { disposers.push(start()); } });
     assert.ok(switcher(dom.window.document));
     assertRc2SwitcherSpacing(dom.window.document);
-    for (const [language, expected] of [['en', 'Navigation'], ['zh-CN', '功能导航']]) {
+    for (const [language, hostLabel] of [['en', 'Global panels'], ['zh-CN', '全局面板']]) {
       dom.window.document.documentElement.lang = language;
+      dom.window.document.querySelector('nav').setAttribute('aria-label', hostLabel);
       await nextDomUpdate(dom.window);
-      assert.equal(tab(dom.window.document, 'navigation').textContent, expected, '构建产物通过公开入口同步语言');
+      assert.equal(tab(dom.window.document, 'navigation').textContent, hostLabel, '构建产物通过公开入口同步宿主标签');
     }
     tab(dom.window.document, 'navigation').click();
     assert.equal(shown(dom.window.document, 'navigation'), true);

@@ -98,7 +98,7 @@ export function installNavigationFold(document, options = {}) {
 [data-dk-attention-group]{display:flex;flex-direction:column;min-width:0}
 [data-dk-attention-group]+[data-dk-attention-group]{padding-top:4px}
 [data-dk-attention-heading]{padding:2px 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,currentColor));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-[data-dk-attention-row]{display:flex;position:relative;align-items:center;width:100%;height:32px;box-sizing:border-box;margin:0;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));border:0;border-radius:var(--dsw-radius-md,6px);background:transparent;color:var(--dsw-alias-label-primary,currentColor);font:inherit;font-size:14px;line-height:20px;text-align:start;cursor:pointer;-webkit-app-region:no-drag}
+[data-dk-attention-row]{display:flex;position:relative;align-items:center;width:100%;height:32px;box-sizing:border-box;margin:0;padding:0 8px;padding-inline-end:8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px));border:0;border-radius:var(--dsw-radius-md,6px);background:transparent;color:var(--dsw-alias-label-primary,currentColor);font:inherit;font-size:14px;line-height:20px;text-align:start;cursor:pointer;-webkit-app-region:no-drag}
 @media(hover:hover){[data-dk-attention-row]:hover{background-color:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}}
 [data-dk-attention-row]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:-2px}
 [data-dk-attention-slot]{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:20px}
@@ -551,9 +551,13 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     if (title && (spacer.parentElement !== header || spacer.nextElementSibling !== title)) title.before(spacer);
     setLabel(tabs.get('workspace'), workspace.label);
     // DSH's locale service mirrors its active language to <html lang>.
-    // Follow that application setting, not the OS/browser language or host text.
+    // Follow that application setting, not the OS/browser language.
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
-    setLabel(tabs.get('navigation'), zh ? '功能导航' : 'Navigation');
+    // 0.3.0 calls the left group "全局面板"/"Global panels"; older builds call
+    // it "功能导航". Prefer the host's localized label so the tab keeps naming
+    // the same group across versions, and fall back only when it is absent.
+    const hostNavigationLabel = nav.getAttribute('aria-label')?.trim();
+    setLabel(tabs.get('navigation'), hostNavigationLabel || (zh ? '全局面板' : 'Panels'));
     const switcherLabel = zh ? '侧栏分组' : 'Sidebar sections';
     if (switcher.getAttribute('aria-label') !== switcherLabel) switcher.setAttribute('aria-label', switcherLabel);
     // A hidden panel cannot take focus, so follow the host when it opens search.
