@@ -350,6 +350,21 @@ test('手动置顶的会话在关注栏单独成组，优先于状态分组', ()
   } finally { dispose(); dom.window.close(); }
 });
 
+test('上层容器拦住冒泡时，置顶行仍能打开会话', () => {
+  const { dom, document, attention, dispose } = setup({
+    pinned: ['idle-1'],
+    statuses: { 'run-new': { running: true } },
+  });
+  try {
+    // 原生列表可能在外层处理拖拽/选择并停止冒泡；行自己的监听在目标阶段
+    // 先于任何祖先冒泡监听执行，因此跳转不能依赖委托到关注栏容器。
+    const blocker = event => event.stopPropagation();
+    document.getElementById('workspace-browser').addEventListener('click', blocker);
+    rows(document)[0].querySelector('[data-dk-attention-title]').click();
+    assert.deepEqual(attention.opened, ['idle-1']);
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('置顶行显示所属工作区标签，状态段的行没有标签', () => {
   const workspaceItems = [
     { id: 'ws-front', title: '前端项目', path: '/work/frontend', sessionIds: ['idle-1', 'run-new'] },
@@ -1108,16 +1123,19 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     },
     contextMenus,
   };
+  const injected = [];
   try {
     client.apply({
       effect(start) { disposers.push(start()); },
       inject(names, activate) {
-        const scope = { effect(start) { disposers.push(start()); } };
-        for (const name of names) scope[name] = services[name];
+        injected.push(...names);
+        const scope = { effect(start) { disposers.push(start()); }, ...services };
         activate(scope);
       },
     });
     await settle(dom.window);
+    assert.ok(injected.includes('uiSession.sessionStatus'),
+      '状态源作为嵌套服务注入，避免绑定早于服务注册');
     assert.ok(strip(document));
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
     assert.deepEqual(rowActions(rows(document)[0]), ['menu', 'archive', 'pin'],

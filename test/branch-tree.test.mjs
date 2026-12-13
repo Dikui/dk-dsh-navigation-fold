@@ -326,7 +326,14 @@ test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显�
         if (names.includes('sessions')) {
           provideSessions = () => run({ sessions, effect(start) { sessionDisposers.push(start()); } });
         } else {
-          run({ effect(start) { attentionDisposers.push(start()); } });
+          run({
+            uiSession: { sessionStatus: { getSnapshot: () => new Map(), subscribe: () => () => {} } },
+            uiWorkspace: {},
+            effect(start) {
+              const stop = start();
+              if (typeof stop === 'function') attentionDisposers.push(stop);
+            },
+          });
         }
       },
       effect(start) { disposers.push(start()); },
@@ -347,7 +354,8 @@ test('构建产物通过宿主 sessions 的 Fork 通知在 HoverCard 行上显�
     assert.equal(toggle(document, parent.id), null);
     assert.ok(document.querySelector('[data-dk-panel-switcher]'));
   } finally {
-    for (const dispose of [...disposers, ...sessionDisposers, ...attentionDisposers].reverse()) dispose();
+    for (const dispose of [...disposers, ...sessionDisposers, ...attentionDisposers]
+      .filter(stop => typeof stop === 'function').reverse()) dispose();
     dom.window.close();
   }
 });
