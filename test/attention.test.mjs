@@ -1129,13 +1129,14 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
       effect(start) { disposers.push(start()); },
       inject(names, activate) {
         injected.push(...names);
+        if (!names.every(name => Object.hasOwn(services, name))) return;
         const scope = { effect(start) { disposers.push(start()); }, ...services };
         activate(scope);
       },
     });
     await settle(dom.window);
-    assert.ok(injected.includes('uiSession.sessionStatus'),
-      '状态源作为嵌套服务注入，避免绑定早于服务注册');
+    assert.deepEqual(injected, ['sessions', 'workspaces', 'uiSession', 'uiWorkspace', 'contextMenus'],
+      '按 Cordis 服务名注入；sessionStatus 是 uiSession 的属性，不是独立服务');
     assert.ok(strip(document));
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
     assert.deepEqual(rowActions(rows(document)[0]), ['menu', 'archive', 'pin'],
