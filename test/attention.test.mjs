@@ -1114,7 +1114,8 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
   const services = {
     sessions,
     workspaces,
-    uiSession: { sessionStatus: attention.status },
+    'uiSession.sessionStatus': attention.status,
+    uiSession: {},
     uiWorkspace: {
       openSession: id => attention.openSession(id),
       pinSession: id => attention.pinSession(id),
@@ -1135,8 +1136,9 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
       },
     });
     await settle(dom.window);
-    assert.deepEqual(injected, ['sessions', 'workspaces', 'uiSession', 'uiWorkspace', 'contextMenus'],
-      '按 Cordis 服务名注入；sessionStatus 是 uiSession 的属性，不是独立服务');
+    assert.deepEqual(injected,
+      ['sessions', 'workspaces', 'uiSession.sessionStatus', 'uiSession', 'uiWorkspace', 'contextMenus'],
+      '桌面版把状态源作为独立服务 uiSession.sessionStatus 提供，动作服务单独注入');
     assert.ok(strip(document));
     assert.deepEqual(headings(document), ['置顶 1', '运行中 1', '未读 1']);
     assert.deepEqual(rowActions(rows(document)[0]), ['menu', 'archive', 'pin'],
@@ -1162,6 +1164,60 @@ test('构建产物通过公开注入装配关注栏并可完全停用', async ()
     assert.equal(hostRow.parentElement, section);
     assert.equal(document.querySelector('[data-dk-panel-hidden]'), null);
     assert.notEqual(dom.window.getComputedStyle(document.getElementById('workspace-list')).display, 'none');
+  } finally { for (const stop of disposers) stop(); dom.window.close(); }
+});
+
+test('status falls back to the uiSession.sessionStatus property on newer clients', async () => {
+  const fixture = rowsFixture();
+  const sessions = makeSessions(fixture);
+  const attention = makeAttention();
+  attention.set({ 'run-new': { running: true } });
+  const workspaces = makeWorkspaces({ pinned: [], items: [] });
+  const contextMenus = makeContextMenus();
+  const markup = groupedSidebarMarkup([
+    { id: 'ws1', rows: sessionRow('run-new', '重构登录模块') },
+  ]);
+  const dom = new JSDOM(`<!doctype html><html lang="zh-CN"><head></head><body>${markup}</body></html>`, {
+    url: 'http://localhost/', pretendToBeVisual: true,
+  });
+  const { document } = dom.window;
+  let client;
+  const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  runInNewContext(code, {
+    window: { __ModuleLoader__: { load(definition) { client = definition.factory(); } } },
+    document,
+  });
+  const disposers = [];
+  // 0.3.x exposes the feed as an own property; the dotted service is absent.
+  const services = {
+    sessions,
+    workspaces,
+    uiSession: { sessionStatus: attention.status },
+    uiWorkspace: {
+      openSession: id => attention.openSession(id),
+      pinSession: id => attention.pinSession(id),
+      unpinSession: id => attention.unpinSession(id),
+      archiveSession: id => attention.archiveSession(id),
+    },
+    contextMenus,
+  };
+  const injected = [];
+  try {
+    client.apply({
+      effect(start) { disposers.push(start()); },
+      inject(names, activate) {
+        injected.push(...names);
+        if (!names.every(name => Object.hasOwn(services, name))) return;
+        const scope = { effect(start) { disposers.push(start()); }, ...services };
+        activate(scope);
+      },
+    });
+    await settle(dom.window);
+    assert.deepEqual(injected,
+      ['sessions', 'workspaces', 'uiSession.sessionStatus', 'uiSession', 'uiWorkspace', 'contextMenus'],
+      '未提供的点号服务只挂起，uiSession 属性仍能绑定状态');
+    assert.ok(strip(document));
+    assert.deepEqual(headings(document), ['运行中 1']);
   } finally { for (const stop of disposers) stop(); dom.window.close(); }
 });
 
