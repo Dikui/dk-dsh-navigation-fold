@@ -932,7 +932,16 @@ test('状态变化即时刷新，确认完成后回到运行中', async () => {
   } finally { dispose(); dom.window.close(); }
 });
 
-test('主窗口内完成的会话保留为未读，点击关注栏该行才移除', async () => {
+function conversation(document, id) {
+  const content = document.createElement('div');
+  content.dataset.conversationContent = '';
+  content.dataset.conversationSession = id;
+  content.innerHTML = '<div data-conversation-scroll><p>消息</p><div data-composer-seat><textarea></textarea></div></div>';
+  document.body.append(content);
+  return content;
+}
+
+test('主窗口内完成后，打开入口不确认，点击对应会话正文才移除未读', async () => {
   const { dom, document, attention, dispose } = setup({
     statuses: { 'run-new': { running: true } },
   });
@@ -948,7 +957,13 @@ test('主窗口内完成的会话保留为未读，点击关注栏该行才移�
     rows(document)[0].click();
     await settle(dom.window);
     assert.deepEqual(attention.opened, ['run-new']);
-    assert.equal(rows(document).length, 0, '点击该行即确认，不再显示');
+    conversation(document, 'run-old').querySelector('p').click();
+    const content = conversation(document, 'run-new');
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['未读 1']);
+    content.querySelector('p').click();
+    await settle(dom.window);
+    assert.equal(rows(document).length, 0);
     assert.equal(hidden(document), true);
   } finally { dispose(); dom.window.close(); }
 });
@@ -978,7 +993,25 @@ test('本地未读的会话重新运行后回到运行中', async () => {
   } finally { dispose(); dom.window.close(); }
 });
 
-test('置顶会话本地记为未读后圆点变绿，点击后恢复置顶色', async () => {
+test('宿主打开时自动清除未读，关注栏仍等会话内点击，确认后不受旧快照影响', async () => {
+  const { dom, document, attention, dispose } = setup({
+    statuses: { 'done-1': { completionUnread: true }, 'run-new': { running: true } },
+  });
+  try {
+    attention.set({ 'done-1': { completionUnread: false }, 'run-new': { completionUnread: true } });
+    await settle(dom.window);
+    assert.deepEqual(headings(document), ['未读 2']);
+    conversation(document, 'run-new').querySelector('p').click();
+    attention.set({ 'done-1': { completionUnread: false }, 'run-new': { completionUnread: true } });
+    await settle(dom.window);
+    assert.deepEqual(rows(document).map(row => row.dataset.dkAttentionId), ['done-1']);
+    conversation(document, 'done-1').querySelector('p').click();
+    await settle(dom.window);
+    assert.equal(hidden(document), true);
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('置顶会话本地记为未读后圆点变绿，点击输入区后恢复置顶色', async () => {
   const { dom, document, attention, dispose } = setup({
     statuses: { 'run-old': { running: true } },
     pinned: ['run-old'],
@@ -993,6 +1026,10 @@ test('置顶会话本地记为未读后圆点变绿，点击后恢复置顶色',
     rows(document)[0].click();
     await settle(dom.window);
     assert.deepEqual(attention.opened, ['run-old']);
+    assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'unread');
+    assert.match(rows(document)[0].title, /点击会话正文或输入区/);
+    conversation(document, 'run-old').querySelector('textarea').click();
+    await settle(dom.window);
     assert.equal(rows(document)[0].getAttribute('data-dk-attention-state'), 'pinned');
     assert.deepEqual(headings(document), ['置顶 1'], '置顶行不会离开置顶分组');
   } finally { dispose(); dom.window.close(); }
@@ -1240,6 +1277,9 @@ test('工作区动作晚绑定及解绑时保留同一状态源的本地未读',
   rows(document)[1].click();
   await flush();
   assert.deepEqual(attention.opened, ['run-new']);
+  assert.deepEqual(headings(document), ['置顶 1', '未读 1']);
+  conversation(document, 'run-new').querySelector('p').click();
+  await flush();
   assert.deepEqual(headings(document), ['置顶 1']);
 });
 
