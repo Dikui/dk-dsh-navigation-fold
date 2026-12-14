@@ -76,13 +76,15 @@ export function installNavigationFold(document, options = {}) {
 /* One panel at a time: drop the grid's top spacer and the row between panels. */
 [data-dk-panel-switcher]+div>[data-sidebar-scrollport]{grid-template-rows:0px max-content 0px max-content}
 [data-dk-panel-switcher]+div:has(> [data-sidebar-scrollport]){margin-top:0}
-/* Fork hierarchy: the icon is the only new control, and it only exists on a
-   row that currently has a child. A 14px gutter holds the icon for every row
-   in a Fork section, so a level's title still starts farther right than its
-   parent's; a list with no Fork links never gets this attribute and keeps the
-   native padding exactly. */
-[data-dk-branch-row]{position:relative;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + 14px + (var(--dk-branch-depth,0) * 12px))!important}
-[data-dk-branch-toggle]{position:absolute;inset-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + (var(--dk-branch-depth,0) * 12px));top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:14px;height:16px;margin:0;padding:0;border:0;border-radius:3px;background:transparent;color:var(--dsw-alias-state-business-primary,#4d6bfe);cursor:pointer}
+/* Root rows keep the host padding even when the first Fork appears. */
+[data-dk-branch-depth]{padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px) + var(--dsh-workspace-indent,0px) + (var(--dk-branch-depth,0) * 12px))!important}
+[data-dk-branch-toggle]{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;margin:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary,currentColor);cursor:pointer}
+button[data-dk-branch-toggle][aria-expanded]{color:var(--dsw-alias-state-business-primary,#4d6bfe)}
+[data-dk-branch-row] > [data-dk-branch-toggle]{visibility:hidden}
+[data-dk-branch-row]:is(:hover,:focus-within) > [data-dk-branch-toggle]{visibility:visible}
+[data-dk-attention-row]:has([data-dk-branch-toggle]):is(:hover,[data-dk-attention-menu-open]) [data-dk-attention-workspace],
+html[data-input-modality=keyboard] [data-dk-attention-row]:has([data-dk-branch-toggle]):focus-within [data-dk-attention-workspace]{display:none}
+@media(hover:none){[data-dk-attention-row]:has([data-dk-branch-toggle]) [data-dk-attention-workspace]{display:none}[data-dk-branch-row] > [data-dk-branch-toggle]{visibility:visible}}
 [data-dk-branch-toggle] svg{display:block;width:14px;height:14px;pointer-events:none}
 [data-dk-branch-toggle]:focus-visible{outline:2px solid var(--dsw-alias-label-primary,currentColor);outline-offset:1px}
 [data-dk-branch-hidden]{display:none!important}
@@ -257,6 +259,8 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
   }
   function rememberFork(parent, child) {
     if (disposed || typeof parent !== 'string' || !parent || typeof child !== 'string' || !child || parent === child) return;
+    collapsedPins.delete(parent);
+    collapsedBranches.delete(parent);
     forkParents.set(child, parent);
     try { window.localStorage.setItem(forkKey + child, parent); } catch { /* memory only */ }
     schedule();
@@ -387,20 +391,46 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     });
     return button;
   }
-  function ensureBranchToggle(row, item, zh) {
+  // Select the registered menu command, preserving its access checks and error handling.
+  const pendingForks = new Set();
+  async function createFork(row, id, zh) {
+    if (pendingForks.has(id)) return;
+    const menus = contextMenus;
+    let resolution;
+    const unavailable = () => menus?.notify?.(zh ? '当前会话无法创建分支' : 'Fork unavailable for this session');
+    pendingForks.add(id);
+    try {
+      const displayTitle = row.querySelector('[data-dk-attention-title]')?.textContent ?? row.textContent;
+      resolution = menus.resolve({ kind: 'session', value: { sessionId: id, displayTitle } });
+      await resolution.ready;
+      if (disposed || menus !== contextMenus || !row.isConnected) return;
+      const action = resolution.source.getSnapshot().find(entry => entry.commandId === 'session.fork');
+      if (!action || action.disabled) return unavailable();
+      resolution.select(action.id);
+    } catch { unavailable(); }
+    finally { resolution?.dispose(); pendingForks.delete(id); }
+  }
+  function ensureBranchToggle(row, item, zh, actions) {
+    const strip = row.hasAttribute('data-dk-attention-row');
+    const slot = actions ?? row.querySelector('[data-slot="sidebar.workspaces.session.row.action"]')?.parentElement;
     let button = row.querySelector('[data-dk-branch-toggle]');
-    if (!item.hasChildren) {
-      if (button) button.remove();
-      row.removeAttribute('data-dk-branch-parent');
+    row.toggleAttribute('data-dk-branch-parent', item.hasChildren);
+    if (!item.hasChildren && (!slot || typeof contextMenus?.resolve !== 'function')) {
+      button?.remove();
       return;
     }
-    if (!button) button = makeBranchToggle(row.hasAttribute('data-dk-attention-row') ? togglePinnedBranch : toggleBranch);
-    if (row.firstElementChild !== button) row.insertBefore(button, row.firstChild);
-    row.setAttribute('data-dk-branch-parent', '');
+    if (!button) button = makeBranchToggle(id => {
+      if (!button.hasAttribute('aria-expanded')) return createFork(row, id, /^zh/i.test(document.documentElement.lang));
+      if (strip) togglePinnedBranch(id); else toggleBranch(id);
+    });
+    if (strip) button.setAttribute('data-dk-attention-action', 'fork');
+    if (button.parentElement !== (slot ?? row)) (slot ?? row).append(button);
     button.dataset.dkBranchId = item.id;
     const expanded = !item.collapsed;
-    if (button.getAttribute('aria-expanded') !== String(expanded)) button.setAttribute('aria-expanded', String(expanded));
-    const label = zh ? (expanded ? '收起子分支' : '展开子分支') : (expanded ? 'Collapse child branches' : 'Expand child branches');
+    if (!item.hasChildren) button.removeAttribute('aria-expanded');
+    else if (button.getAttribute('aria-expanded') !== String(expanded)) button.setAttribute('aria-expanded', String(expanded));
+    const label = !item.hasChildren ? (zh ? '创建分支' : 'Fork session')
+      : zh ? (expanded ? '收起子分支' : '展开子分支') : (expanded ? 'Collapse child branches' : 'Expand child branches');
     if (button.getAttribute('aria-label') !== label) {
       button.setAttribute('aria-label', label);
       button.title = label;
@@ -427,7 +457,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     if (row.getAttribute('aria-posinset') !== String(item.posinset)) row.setAttribute('aria-posinset', String(item.posinset));
     if (row.getAttribute('aria-setsize') !== String(item.setsize)) row.setAttribute('aria-setsize', String(item.setsize));
     unit.toggleAttribute('data-dk-branch-hidden', item.hidden);
-    ensureBranchToggle(row, item, zh);
+    if (!row.hasAttribute('data-dk-attention-row')) ensureBranchToggle(row, item, zh);
   }
   function clearBranchRow(row) {
     const original = originalBranchAria.get(row);
@@ -494,7 +524,9 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       const { entries, anchor, nested } = parsed;
       if (nested) sections.push(...nested.children);
       const items = forkRows([...entries.keys()], snapshot.byId);
-      if (!items.some(item => item.depth > 0 || item.hasChildren)) {
+      if (!items.some(item => item.depth > 0 || item.hasChildren) &&
+          !(typeof contextMenus?.resolve === 'function' && [...entries.values()].some(({ row }) =>
+            row.querySelector('[data-slot="sidebar.workspaces.session.row.action"]')))) {
         clearSection(section, parsed);
         continue;
       }
@@ -909,7 +941,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     // Language, titles, pin state, and available services are part of the
     // signature: a rename, language switch, pin toggle, or late service bind
     // rebuilds the rows, streamed status noise does not.
-    const capabilities = `${canMenu ? 'm' : ''}${canArchive ? 'a' : ''}${canPin ? 'p' : ''}`;
+    const capabilities = `${typeof contextMenus?.resolve === 'function' ? 'f' : ''}${canMenu ? 'm' : ''}${canArchive ? 'a' : ''}${canPin ? 'p' : ''}`;
     const signature = `${zh}\u0000${capabilities}\u0000${rows.map(row =>
       `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}:${row.workspaceId ?? ''}:${row.workspaceTitle ?? ''}:${JSON.stringify(row.branch)}`
     ).join('\u0000')}`;
@@ -1004,6 +1036,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
             });
             actions.append(pin);
           }
+          ensureBranchToggle(row, item.branch ?? { id: item.id, hasChildren: false }, zh, actions);
           if (actions.childElementCount) {
             // Absolute actions do not widen the row; the hover/focus rules
             // reserve this exact width (buttons plus the 2px gap) only while
