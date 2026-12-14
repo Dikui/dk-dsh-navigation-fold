@@ -170,6 +170,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
   // Collapse is keyed by the recorded session id, so it survives row
   // re-renders and does not depend on DOM order or titles.
   const collapsedBranches = new Set();
+  const collapsedPins = new Set();
   const originalBranchOrder = new Map();
   const originalBranchAria = new WeakMap();
   try {
@@ -296,7 +297,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       };
     } catch { /* Read-only or incompatible service: preserve native behavior. */ }
   }
-  function forkRows(ids, byId) {
+  function forkRows(ids, byId, pins = null) {
     const members = new Set(ids);
     const parents = new Map();
     for (const id of ids) {
@@ -305,12 +306,22 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       parents.set(id, typeof parent === 'string' && parent !== id && members.has(parent) ? parent : null);
     }
     const children = new Map(ids.map(id => [id, []]));
-    const roots = [];
     for (const id of ids) {
       const parent = parents.get(id);
       if (parent) children.get(parent).push(id);
-      else roots.push(id);
     }
+    // Include descendants, never unpinned ancestors. A separately pinned
+    // descendant stays in its parent's tree until that parent is unpinned.
+    let candidates = ids;
+    if (pins) {
+      candidates = [...pins].filter(id => members.has(id));
+      const included = new Set(candidates);
+      for (const id of included) {
+        for (const child of children.get(id)) included.add(child);
+      }
+      for (const id of candidates) if (!included.has(parents.get(id))) parents.set(id, null);
+    }
+    const roots = candidates.filter(id => !parents.get(id));
     const ordered = [];
     const visiting = new Set();
     const visited = new Set();
@@ -319,7 +330,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       visiting.add(id);
       const childIds = children.get(id) ?? [];
       const hasChildren = childIds.length > 0;
-      const collapsed = hasChildren && collapsedBranches.has(id);
+      const collapsed = hasChildren && (pins ? collapsedPins : collapsedBranches).has(id);
       const siblings = parents.get(id) ? children.get(parents.get(id)) : roots;
       ordered.push({
         id,
@@ -337,7 +348,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     for (const id of roots) walk(id, 0, false);
     // A corrupt parent cycle must not make rows disappear. Emit any remaining
     // row as a root; walk() stops when it reaches a node already in progress.
-    for (const id of ids) if (!visited.has(id)) walk(id, 0, false);
+    for (const id of candidates) if (!visited.has(id)) walk(id, 0, false);
     return ordered;
   }
   function toggleBranch(id) {
@@ -346,7 +357,15 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     else collapsedBranches.add(id);
     enhanceBranches();
   }
-  function makeBranchToggle() {
+  function togglePinnedBranch(id) {
+    if (collapsedPins.has(id)) collapsedPins.delete(id);
+    else collapsedPins.add(id);
+    render();
+    for (const button of stripRows.querySelectorAll('[data-dk-branch-toggle]')) {
+      if (button.dataset.dkBranchId === id) button.focus({ preventScroll: true });
+    }
+  }
+  function makeBranchToggle(toggle = toggleBranch) {
     const button = document.createElement('button');
     button.type = 'button';
     button.setAttribute('data-dk-branch-toggle', '');
@@ -354,7 +373,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     button.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      toggleBranch(button.dataset.dkBranchId);
+      toggle(button.dataset.dkBranchId);
     });
     button.addEventListener('pointerdown', event => event.stopPropagation());
     // Pointer events cover modern Chromium; mousedown keeps older row handlers
@@ -364,7 +383,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
       event.preventDefault();
       event.stopPropagation();
-      toggleBranch(button.dataset.dkBranchId);
+      toggle(button.dataset.dkBranchId);
     });
     return button;
   }
@@ -375,7 +394,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       row.removeAttribute('data-dk-branch-parent');
       return;
     }
-    if (!button) button = makeBranchToggle();
+    if (!button) button = makeBranchToggle(row.hasAttribute('data-dk-attention-row') ? togglePinnedBranch : toggleBranch);
     if (row.firstElementChild !== button) row.insertBefore(button, row.firstChild);
     row.setAttribute('data-dk-branch-parent', '');
     button.dataset.dkBranchId = item.id;
@@ -768,7 +787,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     }
     return strip;
   }
-  function pinnedItems(statuses) {
+  function pinnedItems(statuses, pins) {
     let snapshot;
     try { snapshot = workspaceService?.list?.getSnapshot?.(); } catch { snapshot = undefined; }
     const pinnedIds = Array.isArray(snapshot?.pinnedSessionIds) ? snapshot.pinnedSessionIds : [];
@@ -790,16 +809,18 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     const statusById = new Map();
     statuses?.forEach?.((status, id) => statusById.set(id, status));
     const items = [];
-    const seen = new Set();
-    // The registry lists pins most recently pinned first: that is the order the
-    // user created, so it wins over update time inside the pinned group.
-    for (const id of pinnedIds) {
-      if (typeof id !== 'string' || seen.has(id) || archived.has(id)) continue;
-      seen.add(id);
+    for (const id of pinnedIds) pins.add(id);
+    const ids = Object.keys(byId).filter(id => {
       const summary = byId[id];
-      if (!summary || summary.origin === 'subagent' || summary.blank) continue;
+      return summary && !archived.has(id) && summary.origin !== 'subagent' && !summary.blank &&
+        `${summary.displayTitle ?? summary.title ?? ''}`.trim();
+    });
+    for (const branch of forkRows(ids, byId, pins)) {
+      // Hidden descendants remain eligible for waiting/running/unread alerts.
+      if (branch.hidden) continue;
+      const { id } = branch;
+      const summary = byId[id];
       const title = `${summary.displayTitle ?? summary.title ?? ''}`.trim();
-      if (!title) continue;
       const status = statusById.get(id);
       // The dot still reports the Session's current state; only the grouping
       // moves to the pinned section. A locally recorded finish counts as
@@ -812,7 +833,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       // An empty or missing title is the same as no workspace: no empty pill.
       const workspaceTitle = `${owning?.title ?? ''}`.trim();
       items.push({
-        id, title, state, pinned: true, updatedAt: Number(summary.updatedAt) || 0,
+        id, title, state, pinned: pins.has(id), branch, updatedAt: Number(summary.updatedAt) || 0,
         ...(workspaceTitle ? {
           workspaceTitle,
           workspaceId: typeof owning.id === 'string' ? owning.id : undefined,
@@ -864,9 +885,12 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     try { statuses = attention?.status?.getSnapshot?.(); } catch { statuses = undefined; }
     // A Session belongs to one group only: an explicit pin takes precedence
     // over its current status, which still colours the row's dot.
-    const pinned = pinnedItems(statuses);
+    const explicitPins = new Set();
+    const pinned = pinnedItems(statuses, explicitPins);
+    const hasPinnedTree = pinned.some(item => item.branch.hasChildren);
     const pinnedIds = new Set(pinned.map(item => item.id));
     const { waiting, running, unread } = attentionItems(statuses, pinnedIds);
+    for (const item of [...waiting, ...running, ...unread]) item.pinned = explicitPins.has(item.id);
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
     // Pins first, then waiting for the user (it blocks work), then live work,
     // then what finished while the user was elsewhere.
@@ -887,7 +911,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     // rebuilds the rows, streamed status noise does not.
     const capabilities = `${canMenu ? 'm' : ''}${canArchive ? 'a' : ''}${canPin ? 'p' : ''}`;
     const signature = `${zh}\u0000${capabilities}\u0000${rows.map(row =>
-      `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}:${row.workspaceId ?? ''}:${row.workspaceTitle ?? ''}`
+      `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}:${row.workspaceId ?? ''}:${row.workspaceTitle ?? ''}:${JSON.stringify(row.branch)}`
     ).join('\u0000')}`;
     if (signature !== stripSignature) {
       clearMenuMarker();
@@ -934,7 +958,11 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
           row.append(slot, title);
           // Only the pinned segment carries workspace ownership. Status rows
           // stay focused on the state that put them above the list.
-          if (item.pinned && item.workspaceTitle) row.append(makeWorkspaceBadge(item));
+          if (item.workspaceTitle) row.append(makeWorkspaceBadge(item));
+          if (item.branch && hasPinnedTree) {
+            applyBranchRow({ row, unit: row }, item.branch, zh);
+            if (item.branch.hasChildren) row.setAttribute('aria-expanded', String(!item.branch.collapsed));
+          }
           const actions = document.createElement('span');
           actions.setAttribute('data-dk-attention-actions', '');
           if (canMenu) {

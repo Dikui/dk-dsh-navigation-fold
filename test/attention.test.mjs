@@ -248,6 +248,56 @@ function settle(window) {
   return new Promise(resolve => window.setTimeout(resolve, 0));
 }
 
+// small/spec — pinned Fork tree request. setup substitutes host registries.
+const forkFixture = [
+  { id: 'grand', title: '孙', parentId: 'child' },
+  { id: 'child', title: '子', parentId: 'root' },
+  { id: 'root', title: '父' },
+];
+const stripIds = doc => rows(doc).map(row => row.dataset.dkAttentionId);
+test('置顶父会话时多级 Fork 只显示一次，取消后保留单独置顶的子树', async t => {
+  const { dom, document, dispose, workspaces, attention } = setup({ rows: forkFixture, pinned: ['root'] });
+  t.after(dispose);
+  assert.deepEqual(stripIds(document), ['root', 'child', 'grand']);
+  assert.deepEqual(rows(document).map(row => row.getAttribute('aria-level')), ['1','2','3']);
+  const pin = () => rows(document)[1].querySelector('[data-dk-attention-action="pin"]');
+  assert.equal(pin().getAttribute('aria-pressed'), 'false');
+  pin().click();
+  assert.deepEqual(attention.pinned, ['child']);
+  workspaces.set({ pinnedSessionIds: ['child', 'root'] });
+  await settle(dom.window);
+  assert.equal(pin().getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(stripIds(document), ['root', 'child', 'grand']);
+  workspaces.set({ pinnedSessionIds: ['child'] });
+  await settle(dom.window);
+  assert.deepEqual(stripIds(document), ['child', 'grand']);
+});
+
+test('折叠置顶分支时待确认提醒仍可见，键盘展开后归回树中', t => {
+  const { dom, document, dispose, attention } = setup({ rows: forkFixture, pinned: ['root', 'grand'],
+    statuses: { grand: { pendingInteraction: true } } });
+  t.after(dispose);
+  rows(document)[0].querySelector('[data-dk-branch-toggle]').click();
+  assert.deepEqual(stripIds(document), ['root', 'grand']);
+  assert.deepEqual(groups(document), ['pinned', 'waiting']);
+  assert.equal(rows(document)[0].getAttribute('aria-expanded'), 'false');
+  assert.equal(rows(document)[1].querySelector('[data-dk-attention-action="pin"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(document.activeElement.getAttribute('aria-expanded'), 'false');
+  document.activeElement.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.deepEqual(groups(document), ['pinned']);
+  assert.deepEqual(stripIds(document), ['root', 'child', 'grand']);
+  rows(document)[2].click();
+  assert.deepEqual(attention.opened, ['grand']);
+});
+
+test('新 Fork 跟随置顶父会话，归档和子智能体不会混入', async t => {
+  const { dom, document, sessions, dispose } = setup({ rows: [forkFixture[2]], pinned: ['root'], archived: ['grand'] });
+  t.after(dispose);
+  sessions.update([...forkFixture, { id: 'agent', title: '代理', parentId: 'root', origin: 'subagent' }]);
+  await settle(dom.window);
+  assert.deepEqual(stripIds(document), ['root', 'child']);
+});
+
 test('运行中与未读会话置顶在列表上方，按最近更新排序', () => {
   const { dom, document, dispose } = setup({
     statuses: {
