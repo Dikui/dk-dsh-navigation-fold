@@ -1500,7 +1500,7 @@ test('关注栏不移除 Fork 父行，停用后恢复宿主原始顺序', () =>
   } finally { dispose(); dom.window.close(); }
 });
 
-test('行尾 Fork 只选择原生创建命令，已有分支时改为折叠并保留更多菜单', async t => {
+test('二级会话可连续 Fork，只有左侧箭头折叠子树', async t => {
   const selected = [];
   const contextMenus = {
     open() {},
@@ -1515,14 +1515,21 @@ test('行尾 Fork 只选择原生创建命令，已有分支时改为折叠并�
   };
   const { document, dispose } = setup({ rows: forkFixture, pinned: ['root'], contextMenus });
   t.after(dispose);
-  const [parent, , leaf] = rows(document);
+  const [parent, middle, leaf] = rows(document);
   assert.deepEqual(rowActions(parent), ['menu', 'archive', 'pin', 'fork']);
   assert.equal(parent.style.getPropertyValue('--dk-attention-actions-space'), '98px');
-  const create = leaf.querySelector('[data-dk-attention-actions] [data-dk-branch-toggle]');
+  const create = leaf.querySelector('[data-dk-attention-actions] [data-dk-fork-create]');
   assert.equal(create.hasAttribute('aria-expanded'), false);
   create.click();
   await Promise.resolve();
-  parent.querySelector('[data-dk-branch-toggle]').click();
-  assert.equal(rows(document)[0].getAttribute('aria-expanded'), 'false');
-  assert.deepEqual(selected, [['grand', 'native/fork']]);
+  const again = middle.querySelector('[data-dk-attention-action=fork]');
+  for (let i = 0; i < 2; i++) {
+    again.click();
+    await Promise.resolve();
+    assert.equal(middle.getAttribute('aria-expanded'), 'true');
+  }
+  middle.querySelector('[data-dk-attention-slot] [data-dk-branch-toggle]').click();
+  assert.deepEqual(stripIds(document), ['root', 'child']);
+  assert.equal(rows(document)[1].getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(selected, [['grand', 'native/fork'], ['child', 'native/fork'], ['child', 'native/fork']]);
 });
