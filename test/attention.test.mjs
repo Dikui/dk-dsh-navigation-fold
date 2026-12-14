@@ -1499,3 +1499,30 @@ test('关注栏不移除 Fork 父行，停用后恢复宿主原始顺序', () =>
     assert.equal(child.getAttribute('aria-level'), null);
   } finally { dispose(); dom.window.close(); }
 });
+
+test('行尾 Fork 只选择原生创建命令，已有分支时改为折叠并保留更多菜单', async t => {
+  const selected = [];
+  const contextMenus = {
+    open() {},
+    resolve(target) {
+      return {
+        ready: Promise.resolve(),
+        source: { getSnapshot: () => [{ commandId: 'session.fork', id: 'native/fork' }] },
+        select(id) { selected.push([target.value.sessionId, id]); },
+        dispose() {},
+      };
+    },
+  };
+  const { document, dispose } = setup({ rows: forkFixture, pinned: ['root'], contextMenus });
+  t.after(dispose);
+  const [parent, , leaf] = rows(document);
+  assert.deepEqual(rowActions(parent), ['menu', 'archive', 'pin', 'fork']);
+  assert.equal(parent.style.getPropertyValue('--dk-attention-actions-space'), '98px');
+  const create = leaf.querySelector('[data-dk-attention-actions] [data-dk-branch-toggle]');
+  assert.equal(create.hasAttribute('aria-expanded'), false);
+  create.click();
+  await Promise.resolve();
+  parent.querySelector('[data-dk-branch-toggle]').click();
+  assert.equal(rows(document)[0].getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(selected, [['grand', 'native/fork']]);
+});
