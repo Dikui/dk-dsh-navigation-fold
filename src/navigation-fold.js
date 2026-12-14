@@ -620,11 +620,10 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     // DSH's locale service mirrors its active language to <html lang>.
     // Follow that application setting, not the OS/browser language.
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
-    // 0.3.0 calls the left group "全局面板"/"Global panels"; older builds call
-    // it "功能导航". Prefer the host's localized label so the tab keeps naming
-    // the same group across versions, and fall back only when it is absent.
+    // Shorten only the 0.3.0 English label on the tab, not the host navigation.
     const hostNavigationLabel = nav.getAttribute('aria-label')?.trim();
-    setLabel(tabs.get('navigation'), hostNavigationLabel || (zh ? '全局面板' : 'Panels'));
+    const navigationLabel = hostNavigationLabel === 'Global panels' ? 'Panels' : hostNavigationLabel;
+    setLabel(tabs.get('navigation'), navigationLabel || (zh ? '全局面板' : 'Panels'));
     const switcherLabel = zh ? '侧栏分组' : 'Sidebar sections';
     if (switcher.getAttribute('aria-label') !== switcherLabel) switcher.setAttribute('aria-label', switcherLabel);
     // A hidden panel cannot take focus, so follow the host when it opens search.

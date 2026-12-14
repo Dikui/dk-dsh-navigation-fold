@@ -128,14 +128,16 @@ test('顶部标签默认展示工作区，切换后只显示所选分组', () =>
 });
 
 // small/regression — English host sidebar still showed a Chinese plugin heading (2026-11-08).
-test('标签取宿主标题；英文界面不出现中文文案', () => {
+// small/regression — #12: only the plugin tab uses the short English name.
+test('英文标签显示 Panels，不改写宿主导航名称', () => {
   const markup = sidebarMarkup()
     .replace('>工作区<', '>Workspaces<')
     .replace('aria-label="全局面板"', 'aria-label="Global panels"');
   const english = setup(markup, window => { window.document.documentElement.lang = 'en'; });
   try {
     assert.equal(tab(english.document, 'workspace').textContent, 'Workspaces');
-    assert.equal(tab(english.document, 'navigation').textContent, 'Global panels');
+    assert.equal(tab(english.document, 'navigation').textContent, 'Panels');
+    assert.equal(english.document.querySelector('nav').getAttribute('aria-label'), 'Global panels');
     assert.equal(switcher(english.document).getAttribute('aria-label'), 'Sidebar sections');
   } finally { english.dispose(); english.dom.window.close(); }
 });
@@ -163,8 +165,9 @@ test('原地切换语言或宿主标题只更新文字，不重建标签也不�
     const navigationTab = tab(document, 'navigation');
     navigationTab.click();
     for (const [language, hostLabel, expected, hostTitle] of [
-      ['en', 'Global panels', 'Global panels', 'Workspaces'],
+      ['en', 'Global panels', 'Panels', 'Workspaces'],
       ['zh-CN', '全局面板', '全局面板', '工作区'],
+      ['en-US', 'Navigation', 'Navigation', 'Workspaces'],
       ['en-US', 'Panels', 'Panels', 'Sessions'],
     ]) {
       // The host localizes its own label; the tab must follow it without rebuilding.
@@ -468,11 +471,13 @@ test('构建产物通过宿主模块入口挂载，插件生命周期结束即�
     client.apply({ effect(start) { disposers.push(start()); } });
     assert.ok(switcher(dom.window.document));
     assertRc2SwitcherSpacing(dom.window.document);
-    for (const [language, hostLabel] of [['en', 'Global panels'], ['zh-CN', '全局面板']]) {
+    for (const [language, hostLabel, expected] of [
+      ['en', 'Global panels', 'Panels'], ['zh-CN', '全局面板', '全局面板'],
+    ]) {
       dom.window.document.documentElement.lang = language;
       dom.window.document.querySelector('nav').setAttribute('aria-label', hostLabel);
       await nextDomUpdate(dom.window);
-      assert.equal(tab(dom.window.document, 'navigation').textContent, hostLabel, '构建产物通过公开入口同步宿主标签');
+      assert.equal(tab(dom.window.document, 'navigation').textContent, expected, '构建产物通过公开入口同步标签');
     }
     tab(dom.window.document, 'navigation').click();
     assert.equal(shown(dom.window.document, 'navigation'), true);
