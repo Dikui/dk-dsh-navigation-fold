@@ -136,7 +136,7 @@ html[data-input-modality=keyboard] [data-dk-attention-row]:has([data-dk-fork-cre
 [data-dk-attention-row][data-dk-attention-state=pending] [data-dk-attention-dot]{background:var(--dsw-alias-state-warn-primary,#d98a00)}
 [data-dk-attention-row][data-dk-attention-state=unread] [data-dk-attention-dot]{background:var(--dsw-alias-state-done-primary,var(--dsw-alias-state-success-primary,#2ea043))}
 [data-dk-attention-title]{flex:1;min-width:0;margin-inline-start:var(--dsh-sidebar-label-gap,6px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* Pinned rows name the owning workspace beside the title. The badge is a
+/* Attention rows name the owning workspace beside the title. The badge is a
    non-shrinking right slot: the title ellipsizes first, and the badge sits at
    the row's trailing content edge while the row actions are out of the layout.
    When the actions appear they take their width from that edge, so the badge
@@ -855,12 +855,8 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     }
     return strip;
   }
-  function pinnedItems(statuses, pins) {
-    let snapshot;
-    try { snapshot = workspaceService?.list?.getSnapshot?.(); } catch { snapshot = undefined; }
-    const pinnedIds = Array.isArray(snapshot?.pinnedSessionIds) ? snapshot.pinnedSessionIds : [];
-    if (pinnedIds.length === 0) return [];
-    const archived = new Set(Array.isArray(snapshot?.archivedSessionIds) ? snapshot.archivedSessionIds : []);
+  function attachWorkspaces(rows, snapshot) {
+    if (!rows.length) return;
     // Ownership comes only from the public workspace snapshot. The first
     // workspace in host order that lists the session wins, matching the core
     // sidebar's owning-group rule; no DOM text or extra host dependency.
@@ -873,11 +869,21 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
         }
       }
     }
+    for (const row of rows) {
+      const owning = workspaceBySession.get(row.id);
+      const title = `${owning?.title ?? ''}`.trim();
+      if (!title) continue;
+      row.workspaceTitle = title;
+      if (typeof owning.id === 'string') row.workspaceId = owning.id;
+      if (typeof owning.path === 'string') row.workspacePath = owning.path;
+    }
+  }
+  function pinnedItems(statuses, pins, archived) {
+    if (!pins.size) return [];
     const byId = sessions?.list?.getSnapshot?.()?.byId ?? {};
     const statusById = new Map();
     statuses?.forEach?.((status, id) => statusById.set(id, status));
     const items = [];
-    for (const id of pinnedIds) pins.add(id);
     const ids = Object.keys(byId).filter(id => {
       const summary = byId[id];
       return summary && !archived.has(id) && summary.origin !== 'subagent' && !summary.blank &&
@@ -897,30 +903,13 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       if (status?.pendingInteraction) state = 'pending';
       else if (status?.running) state = 'running';
       else if (locallyUnread.has(id)) state = 'unread';
-      const owning = workspaceBySession.get(id);
-      // An empty or missing title is the same as no workspace: no empty pill.
-      const workspaceTitle = `${owning?.title ?? ''}`.trim();
-      items.push({
-        id, title, state, pinned: pins.has(id), branch, updatedAt: Number(summary.updatedAt) || 0,
-        ...(workspaceTitle ? {
-          workspaceTitle,
-          workspaceId: typeof owning.id === 'string' ? owning.id : undefined,
-          workspacePath: typeof owning.path === 'string' ? owning.path : undefined,
-        } : {}),
-      });
+      items.push({ id, title, state, pinned: pins.has(id), branch, updatedAt: Number(summary.updatedAt) || 0 });
     }
     return items;
   }
-  function attentionItems(statuses, excluded) {
+  function attentionItems(statuses, excluded, archived) {
     const snapshot = sessions?.list?.getSnapshot?.();
     const byId = snapshot?.byId ?? {};
-    // Archive is a host action on the same registry that owns pins. A session
-    // archived from the menu must leave every group, not just the pinned one.
-    let archived = new Set();
-    try {
-      const registry = workspaceService?.list?.getSnapshot?.();
-      if (Array.isArray(registry?.archivedSessionIds)) archived = new Set(registry.archivedSessionIds);
-    } catch { /* Without the registry there is no archive state to apply. */ }
     const waiting = [];
     const running = [];
     const unread = [];
@@ -953,11 +942,14 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     try { statuses = attention?.status?.getSnapshot?.(); } catch { statuses = undefined; }
     // A Session belongs to one group only: an explicit pin takes precedence
     // over its current status, which still colours the row's dot.
-    const explicitPins = new Set();
-    const pinned = pinnedItems(statuses, explicitPins);
+    let registry;
+    try { registry = workspaceService?.list?.getSnapshot?.(); } catch { registry = undefined; }
+    const explicitPins = new Set(Array.isArray(registry?.pinnedSessionIds) ? registry.pinnedSessionIds : []);
+    const archived = new Set(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : []);
+    const pinned = pinnedItems(statuses, explicitPins, archived);
     const hasPinnedTree = pinned.some(item => item.branch.hasChildren);
     const pinnedIds = new Set(pinned.map(item => item.id));
-    const { waiting, running, unread } = attentionItems(statuses, pinnedIds);
+    const { waiting, running, unread } = attentionItems(statuses, pinnedIds, archived);
     for (const item of [...waiting, ...running, ...unread]) item.pinned = explicitPins.has(item.id);
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
     // Pins first, then waiting for the user (it blocks work), then live work,
@@ -974,12 +966,13 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     const canArchive = typeof attention?.archiveSession === 'function';
     const canPin = typeof attention?.pinSession === 'function' && typeof attention?.unpinSession === 'function';
     const rows = groups.flatMap(([, , items]) => items);
+    attachWorkspaces(rows, registry);
     // Language, titles, pin state, and available services are part of the
     // signature: a rename, language switch, pin toggle, or late service bind
     // rebuilds the rows, streamed status noise does not.
     const capabilities = `${typeof contextMenus?.resolve === 'function' ? 'f' : ''}${canMenu ? 'm' : ''}${canArchive ? 'a' : ''}${canPin ? 'p' : ''}`;
     const signature = `${zh}\u0000${capabilities}\u0000${rows.map(row =>
-      `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}:${row.workspaceId ?? ''}:${row.workspaceTitle ?? ''}:${JSON.stringify(row.branch)}`
+      `${row.state}:${row.id}:${row.title}:${row.pinned ? 1 : 0}:${row.workspaceId ?? ''}:${row.workspaceTitle ?? ''}:${row.workspacePath ?? ''}:${JSON.stringify(row.branch)}`
     ).join('\u0000')}`;
     if (signature !== stripSignature) {
       clearMenuMarker();
@@ -1024,8 +1017,6 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
           title.setAttribute('data-dk-attention-title', '');
           title.textContent = item.title;
           row.append(slot, title);
-          // Only the pinned segment carries workspace ownership. Status rows
-          // stay focused on the state that put them above the list.
           if (item.workspaceTitle) row.append(makeWorkspaceBadge(item));
           if (item.branch && hasPinnedTree) {
             applyBranchRow({ row, unit: row }, item.branch, zh);

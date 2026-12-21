@@ -415,7 +415,7 @@ test('上层容器拦住冒泡时，置顶行仍能打开会话', () => {
   } finally { dispose(); dom.window.close(); }
 });
 
-test('置顶行显示所属工作区标签，状态段的行没有标签', () => {
+test('置顶与运行中行都显示所属工作区标签', () => {
   const workspaceItems = [
     { id: 'ws-front', title: '前端项目', path: '/work/frontend', sessionIds: ['idle-1', 'run-new'] },
     { id: 'ws-back', title: '后端项目', path: '/work/backend', sessionIds: ['run-old'] },
@@ -429,8 +429,7 @@ test('置顶行显示所属工作区标签，状态段的行没有标签', () =>
     const [idle, runOld, runNew] = rows(document);
     assert.equal(badgeText(idle), '前端项目');
     assert.equal(badgeText(runOld), '后端项目');
-    assert.equal(runNew.querySelector('[data-dk-attention-workspace]'), null,
-      '状态段仍是状态集合，不显示工作区归属');
+    assert.equal(badgeText(runNew), '前端项目');
     const badge = idle.querySelector('[data-dk-attention-workspace]');
     assert.equal(badge.title, '前端项目', 'hover 给出完整工作区名');
     assert.equal(badge.getAttribute('data-dk-attention-workspace-id'), 'ws-front');
@@ -445,6 +444,24 @@ test('置顶行显示所属工作区标签，状态段的行没有标签', () =>
           : element.hasAttribute('data-dk-attention-workspace') ? 'badge'
             : element.hasAttribute('data-dk-attention-actions') ? 'actions' : 'other'),
     ['slot', 'title', 'badge', 'actions'], '标签在标题右侧、行尾操作之前');
+  } finally { dispose(); dom.window.close(); }
+});
+
+test('没有置顶时，待确认、运行中和未读行也显示各自的工作区', () => {
+  const { dom, document, dispose } = setup({
+    pinned: [],
+    statuses: {
+      'run-old': { pendingInteraction: true, running: true },
+      'run-new': { running: true },
+      'done-1': { completionUnread: true },
+    },
+    workspaceItems: [
+      { id: 'ws1', title: '前端', sessionIds: ['run-old', 'done-1'] },
+      { id: 'ws2', title: '后端', sessionIds: ['run-new'] },
+    ],
+  });
+  try {
+    assert.deepEqual(rows(document).map(badgeText), ['前端', '后端', '前端']);
   } finally { dispose(); dom.window.close(); }
 });
 
