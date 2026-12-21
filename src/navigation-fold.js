@@ -878,7 +878,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
       if (typeof owning.path === 'string') row.workspacePath = owning.path;
     }
   }
-  function pinnedItems(statuses, pins, archived) {
+  function pinnedItems(statuses, pins, omitted) {
     if (!pins.size) return [];
     const byId = sessions?.list?.getSnapshot?.()?.byId ?? {};
     const statusById = new Map();
@@ -886,7 +886,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     const items = [];
     const ids = Object.keys(byId).filter(id => {
       const summary = byId[id];
-      return summary && !archived.has(id) && summary.origin !== 'subagent' && !summary.blank &&
+      return summary && !omitted.has(id) && summary.origin !== 'subagent' && !summary.blank &&
         `${summary.displayTitle ?? summary.title ?? ''}`.trim();
     });
     for (const branch of forkRows(ids, byId, pins)) {
@@ -907,7 +907,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     }
     return items;
   }
-  function attentionItems(statuses, excluded, archived) {
+  function attentionItems(statuses, excluded, omitted) {
     const snapshot = sessions?.list?.getSnapshot?.();
     const byId = snapshot?.byId ?? {};
     const waiting = [];
@@ -915,7 +915,7 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     const unread = [];
     const seen = new Set();
     statuses?.forEach?.((status, id) => {
-      if (!status || typeof id !== 'string' || seen.has(id) || excluded?.has(id) || archived.has(id)) return;
+      if (!status || typeof id !== 'string' || seen.has(id) || excluded?.has(id) || omitted.has(id)) return;
       seen.add(id);
       const summary = byId[id];
       // Subagents and blank placeholders are not workspace session entries.
@@ -945,11 +945,18 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     let registry;
     try { registry = workspaceService?.list?.getSnapshot?.(); } catch { registry = undefined; }
     const explicitPins = new Set(Array.isArray(registry?.pinnedSessionIds) ? registry.pinnedSessionIds : []);
-    const archived = new Set(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : []);
-    const pinned = pinnedItems(statuses, explicitPins, archived);
+    const omitted = new Set(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : []);
+    // Exclude team sessions only from this strip, never from the host registry.
+    try {
+      const roster = botRoster?.getSnapshot?.();
+      for (const index of [roster?.byId, roster?.roomsById]) {
+        for (const id of Object.keys(index ?? {})) omitted.add(id);
+      }
+    } catch { /* An unavailable Bot plugin must not hide ordinary sessions. */ }
+    const pinned = pinnedItems(statuses, explicitPins, omitted);
     const hasPinnedTree = pinned.some(item => item.branch.hasChildren);
     const pinnedIds = new Set(pinned.map(item => item.id));
-    const { waiting, running, unread } = attentionItems(statuses, pinnedIds, archived);
+    const { waiting, running, unread } = attentionItems(statuses, pinnedIds, omitted);
     for (const item of [...waiting, ...running, ...unread]) item.pinned = explicitPins.has(item.id);
     const zh = /^zh(?:-|$)/i.test(document.documentElement.lang);
     // Pins first, then waiting for the user (it blocks work), then live work,
@@ -1492,6 +1499,25 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     schedule();
     return release;
   }
+  // The Bot return action exposes the indexed roster even in Workspaces mode.
+  // Follow late registration and plugin unload without polling or matching titles.
+  const footer = 'sidebar.footer.action';
+  let botRoster, offRoster, offFooter;
+  function followBots() {
+    let next;
+    try {
+      const entry = options.slots?.entries(footer).find(item => item.options?.id === 'bot-return');
+      next = entry?.inject?.()?.hooks?.roster;
+    } catch { /* Optional integration; fall back to the original groups. */ }
+    if (next === botRoster) return;
+    offRoster?.();
+    offRoster = undefined;
+    botRoster = next;
+    try { offRoster = next?.subscribe?.(schedule); } catch { /* Snapshot only. */ }
+    schedule();
+  }
+  try { offFooter = options.slots?.subscribe(footer, followBots); } catch { /* Older client. */ }
+  followBots();
   if (options.attention) bindAttention(options.attention);
   options.onBindSessions?.(bindSessions);
   options.onBindAttention?.(bindAttention);
@@ -1520,6 +1546,8 @@ html[data-input-modality='keyboard'] [data-dk-attention-row]:focus-within{paddin
     window.removeEventListener('storage', storageChanged);
     document.removeEventListener('click', acknowledgeConversation, true);
     unbind?.();
+    offFooter?.();
+    offRoster?.();
     unbindAttention?.();
     unbindWorkspaces?.();
     unbindContextMenus?.();

@@ -191,7 +191,7 @@ function groupedSidebarMarkup(sections) {
 }
 
 function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = [], workspaceItems = [], delayed = false,
-  listArea = false, contextMenus, markup } = {}) {
+  listArea = false, contextMenus, markup, slots } = {}) {
   const sessions = makeSessions(rows);
   const attention = makeAttention();
   attention.set(statuses);
@@ -213,7 +213,7 @@ function setup({ rows = rowsFixture(), statuses = {}, pinned = [], archived = []
       onBindWorkspaces(next) { bindWorkspaces = next; },
       onBindContextMenus(next) { bindContextMenus = next; },
     }
-    : { sessions, attention, workspaces, contextMenus });
+    : { sessions, attention, workspaces, contextMenus, slots });
   return { dom, document, sessions, attention, workspaces, contextMenus, dispose, bind, bindWorkspaces, bindContextMenus };
 }
 
@@ -1549,4 +1549,39 @@ test('二级会话可连续 Fork，只有左侧箭头折叠子树', async t => {
   assert.deepEqual(stripIds(document), ['root', 'child']);
   assert.equal(rows(document)[1].getAttribute('aria-expanded'), 'false');
   assert.deepEqual(selected, [['grand', 'native/fork'], ['child', 'native/fork'], ['child', 'native/fork']]);
+});
+
+
+test('顶部按 Bot 名册过滤各组，保留同名普通会话，支持迟加载与卸载', async t => {
+  let entry, refresh, changed, snapshot = {};
+  const slots = {
+    entries: key => key === 'sidebar.footer.action' && entry ? [entry] : [],
+    subscribe(key, fn) { refresh = fn; return () => { refresh = undefined; }; },
+  };
+  const roster = {
+    getSnapshot: () => snapshot,
+    subscribe(fn) { changed = fn; return () => { changed = undefined; }; },
+  };
+  const { dom, document, dispose } = setup({ slots, pinned: ['pin'],
+    rows: ['pin', 'run', 'room', 'wait', 'ordinary'].map(id => ({ id, title: 'Same Bot' })),
+    statuses: { run: { running: true }, room: { completionUnread: true },
+      wait: { pendingInteraction: true }, ordinary: { completionUnread: true } },
+  });
+  t.after(dispose);
+  const all = ['置顶 1', '待确认 1', '运行中 1', '未读 2'];
+  assert.deepEqual(headings(document), all);
+  entry = { options: { id: 'bot-return' }, inject: () => ({ hooks: { roster } }) };
+  refresh();
+  snapshot = { byId: { pin: {}, run: {}, wait: {} }, roomsById: { room: {} } };
+  changed();
+  await settle(dom.window);
+  assert.deepEqual(stripIds(document), ['ordinary']);
+  assert.deepEqual(headings(document), ['未读 1']);
+  entry = undefined;
+  refresh();
+  await settle(dom.window);
+  assert.equal(changed, undefined);
+  assert.deepEqual(headings(document), all);
+  dispose();
+  assert.equal(refresh, undefined);
 });
