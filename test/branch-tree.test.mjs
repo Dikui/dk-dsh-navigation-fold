@@ -98,7 +98,12 @@ function rows(document) {
 }
 
 function order(document) {
-  return rows(document).map(row => row.getAttribute('data-row-key').slice('session:'.length));
+  const rank = row => {
+    const unit = row.parentElement.tagName === 'SPAN' ? row.parentElement : row;
+    const css = document.defaultView.getComputedStyle(unit);
+    return Number(css.order === 'var(--dk-branch-order)' ? css.getPropertyValue('--dk-branch-order') : css.order);
+  };
+  return rows(document).sort((a, b) => rank(a) - rank(b)).map(row => row.dataset.rowKey.slice(8));
 }
 
 function row(document, id) {
@@ -123,6 +128,20 @@ const forkRows = [
   { id: 'd', parentId: 'a', title: 'D' },
   { id: 'b', parentId: 'a', title: 'B' },
 ];
+
+test('宿主在首个普通会话前插入新行时，不会把置顶根会话挤到普通行后面', async () => {
+  const initial = [{ id: 'p1' }, { id: 'p2' }, { id: 'child', parentId: 'p1' }, { id: 'old' }];
+  const { dom, document, dispose } = setup(initial);
+  try {
+    row(document, 'child').insertAdjacentHTML('beforebegin', sessionRow({ id: 'new' }));
+    await nextDomUpdate(dom.window);
+    assert.deepEqual(order(document), ['p1', 'child', 'p2', 'new', 'old']);
+    assert.deepEqual(rows(document).map(r => r.dataset.rowKey),
+      ['session:p1', 'session:p2', 'session:new', 'session:child', 'session:old']);
+    dispose();
+    assert.deepEqual(order(document), ['p1', 'p2', 'new', 'child', 'old']);
+  } finally { dom.window.close(); }
+});
 
 test('父行排在子行前，多级 Fork 缩进，只有可展开的行有蓝色图标', () => {
   const { dom, document, dispose } = setup(forkRows);

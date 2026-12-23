@@ -40,7 +40,14 @@ for (const [name, header, parent, child] of [
     const dispose = install();
     const assertOrder = expected => assert.ok(group.children.length === expected.length &&
       expected.every((node, i) => group.children[i] === node), '只移动本组完整会话单元，其他节点不动');
-    assertOrder([heading, nested, parentUnit, childUnit, more]);
+    assertOrder([heading, nested, childUnit, parentUnit, more]);
+    const style = node => document.defaultView.getComputedStyle(node);
+    assert.equal(style(group).display, 'flex');
+    assert.equal(style(group).flexDirection, 'column');
+    const rank = node => Number(style(node).order === 'var(--dk-branch-order)'
+      ? style(node).getPropertyValue('--dk-branch-order') : style(node).order);
+    assert.deepEqual([...group.children].sort((a, b) => rank(a) - rank(b)).map(node => [...group.children].indexOf(node)),
+      [0, 1, 3, 2, 4], '只改变完整会话单元的显示顺序');
     assert.equal(realChild.getAttribute('aria-level'), '2');
     const css = document.defaultView.getComputedStyle(realChild);
     assert.equal(realChild.style.getPropertyValue('--dk-branch-depth'), '1');

@@ -1488,6 +1488,27 @@ test('宿主归档、删除或替换原生行时关注栏不干涉工作区更�
   } finally { dispose(); dom.window.close(); }
 });
 
+test('工作区 Fork 不跨置顶边界，取消置顶后重新挂回父行', async () => {
+  const markup = groupedSidebarMarkup([{ id: 'ws1', rows:
+    sessionRow('a', 'A') + sessionRow('p', 'P') + sessionRow('b', 'B') }]);
+  const { dom, document, dispose, workspaces } = setup({ markup, pinned: ['a', 'p'],
+    rows: [{ id: 'a', title: 'A' }, { id: 'p', title: 'P' }, { id: 'b', title: 'B', parentId: 'a' }] });
+  try {
+    const native = id => document.querySelector(`[data-row-key="session:${id}"]`);
+    assert.notEqual(native('b').getAttribute('aria-level'), '2');
+    assert.deepEqual(stripIds(document), ['a', 'b', 'p']);
+    workspaces.set({ pinnedSessionIds: ['p', 'b'] });
+    await settle(dom.window);
+    assert.equal(native('b').style.getPropertyValue('--dk-branch-order'), '2');
+    assert.equal(native('a').style.getPropertyValue('--dk-branch-order'), '3');
+    assert.notEqual(native('b').getAttribute('aria-level'), '2');
+    workspaces.set({ pinnedSessionIds: [] });
+    await settle(dom.window);
+    assert.equal(native('b').getAttribute('aria-level'), '2');
+    assert.equal(native('a').style.getPropertyValue('--dk-branch-order'), '1');
+  } finally { dispose(); dom.window.close(); }
+});
+
 test('关注栏不移除 Fork 父行，停用后恢复宿主原始顺序', () => {
   const markup = groupedSidebarMarkup([
     { id: 'ws1', rows: sessionRow('b', 'B') + sessionRow('a', 'A') },
@@ -1503,7 +1524,9 @@ test('关注栏不移除 Fork 父行，停用后恢复宿主原始顺序', () =>
     const overflow = section.querySelector('[data-row-key="overflow:ws1"]');
     const parent = section.querySelector('[data-row-key="session:a"]');
     const child = section.querySelector('[data-row-key="session:b"]');
-    assert.deepEqual([...section.children], [heading, parent, child, overflow]);
+    assert.deepEqual([...section.children], [heading, child, parent, overflow]);
+    assert.equal(parent.style.getPropertyValue('--dk-branch-order'), '1');
+    assert.equal(child.style.getPropertyValue('--dk-branch-order'), '2');
     assert.ok(parent.querySelector('[data-dk-branch-toggle]'));
     assert.equal(child.getAttribute('aria-level'), '2');
     assert.equal(rows(document)[0].dataset.dkAttentionId, 'a');
