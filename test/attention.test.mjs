@@ -1608,3 +1608,29 @@ test('顶部按 Bot 名册过滤各组，保留同名普通会话，支持迟加
   dispose();
   assert.equal(refresh, undefined);
 });
+
+test('外部调用、委派和历史分段按归属退出四组，不误删同名普通会话', async t => {
+  let changed, snapshot = {};
+  const roster = {
+    getSnapshot: () => snapshot,
+    subscribe(fn) { changed = fn; return () => { changed = undefined; }; },
+  };
+  const slots = {
+    entries: key => key === 'sidebar.footer.action'
+      ? [{ options: { id: 'bot-return' }, inject: () => ({ hooks: { roster } }) }] : [],
+  };
+  const { dom, document, dispose } = setup({ slots, pinned: ['root'],
+    rows: ['root', 'part', 'sub', 'past', 'ordinary'].map(id => ({ id, title: 'Example (ext sub)' })),
+    statuses: { part: { pendingInteraction: true }, sub: { running: true },
+      past: { completionUnread: true }, ordinary: { completionUnread: true } },
+  });
+  t.after(dispose);
+  assert.deepEqual(headings(document), ['置顶 1', '待确认 1', '运行中 1', '未读 2']);
+  const root = { kind: 'external-thread', botId: 'a', threadId: 'thread' };
+  const sub = { kind: 'bot', botId: 'b' };
+  snapshot = { sessionOwners: { root, part: root, sub, past: sub } };
+  changed();
+  await settle(dom.window);
+  assert.deepEqual(stripIds(document), ['ordinary']);
+  assert.deepEqual(headings(document), ['未读 1']);
+});
